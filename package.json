@@ -1,0 +1,90 @@
+{
+  "name": "luma-player",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Custom TypeScript + Electron + WebGL2 HDR-to-SDR Tone-Mapped Cinema Player & Library",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "node scripts/build-native.cjs && node scripts/build-all.cjs",
+    "build:native": "node scripts/build-native.cjs",
+    "preview": "vite preview",
+    "electron:dev": "cross-env NODE_ENV=development electron electron/main.cjs",
+    "package": "npm run build && npx electron-builder --win nsis --x64",
+    "dist:win": "npm run build && npx electron-builder --win nsis --x64",
+    "dist:dir": "npm run build && npx electron-builder --win dir --x64"
+  },
+  "build": {
+    "appId": "com.antigravity.lumaplayer",
+    "productName": "Luma Player",
+    "npmRebuild": false,
+    "asar": true,
+    "asarUnpack": [
+      "node_modules/ffprobe-static/bin/win32/x64/**/*",
+      "node_modules/ffmpeg-static/ffmpeg.exe",
+      "native/build/luma_native.node"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-server/**/*",
+      "electron/**/*",
+      "native/build/luma_native.node",
+      "build/icon.ico",
+      "package.json",
+      "!vendor/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "vendor/libmpv/libmpv-2.dll",
+        "to": "libmpv/libmpv-2.dll"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico",
+      "signExecutable": false,
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": true,
+      "allowToChangeInstallationDirectory": false,
+      "deleteAppDataOnUninstall": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Luma Player",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    }
+  },
+  "author": "Antigravity",
+  "license": "MIT",
+  "dependencies": {
+    "express": "^5.2.1",
+    "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0",
+    "lucide-react": "^1.16.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.1",
+    "@types/react": "^19.0.8",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "cross-env": "^10.1.0",
+    "electron": "^43.4.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.25.0",
+    "node-api-headers": "^1.9.0",
+    "postcss": "^8.5.1",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --film-black: #0a0a0a;
+  --film-surface: #141413;
+  --film-elevated: #1c1b19;
+  --film-rule: #262523;
+  --film-paper: #efece6;
+  --film-muted: #8c8880;
+  --film-accent: #e5482e;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
+  color: var(--film-paper);
+  background: var(--film-black);
+  -webkit-font-smoothing: antialiased;
+}
+
+html.luma-overlay-mode,
+html.luma-overlay-mode body,
+html.luma-overlay-mode #root {
+  background: transparent !important;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Restrained architectural scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #2f2d2a;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #4d4943;
+}
+
+/* Precision reference-monitor sliders */
+input[type='range'].luma-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].luma-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  background: #33312e;
+}
+
+input[type='range'].luma-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -4px;
+  border-radius: 1px;
+  background: var(--film-paper);
+  border: 1px solid var(--film-black);
+  transition: background-color 0.12s ease;
+}
+
+input[type='range'].luma-slider::-webkit-slider-thumb:hover {
+  background: var(--film-accent);
+}

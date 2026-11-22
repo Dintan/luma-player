@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+release/
+native/build/
+
+# Large third-party binary archives & DLLs (download libmpv-2.dll into vendor/libmpv/)
+vendor/**/*.dll
+vendor/**/*.exe
+vendor/**/*.7z
+vendor/**/*.zip
+vendor/**/*.a
+vendor/**/*.lib
+vendor/**/*.def
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.local

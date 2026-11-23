@@ -16,6 +16,14 @@ vendor/**/*.a
 vendor/**/*.lib
 vendor/**/*.def
 
+# Local AI upscaler weights & compiled TensorRT engines
+*.engine
+*.onnx
+*.plan
+*.trt
+vudoo_exterior*
+models/
+
 # OS & editor files
 .DS_Store
 Thumbs.db

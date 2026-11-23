@@ -272,6 +272,81 @@ export interface NativeChapter {
   time: number;
 }
 
+export type UpscalerEngineId = 'libplacebo' | 'libplacebo-neural' | 'rtx-vsr' | 'local-ai';
+
+export type UpscalerStatus =
+  | 'idle'
+  | 'ready'
+  | 'compiling'
+  | 'exceeds-budget'
+  | 'exceeds-max-shape'
+  | 'missing-runtime'
+  | 'error';
+
+export interface LocalModelEntry {
+  name: string;
+  fileName: string;
+  filePath: string;
+  format: 'engine' | 'onnx';
+  sizeBytes: number;
+  hasMatchingEngine?: boolean;
+}
+
+export interface UpscalerRuntimeInfo {
+  onnxDirectMlAvailable: boolean;
+  tensorRtAvailable: boolean;
+  trtexecAvailable: boolean;
+  rtxVsrAvailable: boolean;
+  hdrDisplayDetected?: boolean;
+  hdrDisplayMaxNits?: number;
+  gpuName: string;
+  driverVersion?: string;
+  trtVersion?: string;
+  trtDownloadProgress?: {
+    stage: string;
+    percent: number;
+    detail: string;
+  } | null;
+  vramTotalMb: number;
+}
+
+export interface UpscalerSettings {
+  engine: UpscalerEngineId;
+  modelFolder: string | null;
+  selectedModel: string | null;
+  refinerModel?: string | null; // Optional Stage 2 1x Creative Refiner sidecar (.onnx)
+  blendStrength: number; // 0-100 (%)
+  creativity?: number; // 0-100 (%) Clarity-inspired neural detail synthesis
+  dynamicClarity?: number; // 0-100 (%) luminance local micro-contrast
+  sharpen?: number; // 0-100 (%) halo-clamped CAS edge polish
+  rtxTrueHdr: boolean;
+  trueHdrChromaTrim?: number; // -30 to 0 (neutralizes RTX TrueHDR saturation boost in SDR->HDR->SDR mode)
+  hdrOutputMode?: 'auto' | 'sdr-tonemap' | 'hdr-passthrough';
+  downscaleIfOversize: boolean;
+  autoBypass4k?: boolean; // skip AI upscaling on native 4K (>=3840x2160) sources
+  maxInputHeight?: number; // 0 (native tiled) | 180 | 270 | 360 | 540
+  scaleFactor?: 2 | 4; // selectable 2x or 4x for RTX VSR & Local AI
+}
+
+export interface UpscalerTelemetry {
+  engine: UpscalerEngineId;
+  backend: string;
+  modelName: string;
+  scaleFactor: number;
+  precision: string;
+  inferMs: number;
+  frameBudgetMs: number;
+  exceedsBudget: boolean;
+  exceedsMaxShape: boolean;
+  framesProcessed?: number;
+  activeInputW?: number;
+  activeInputH?: number;
+  vramUsedMb: number;
+  vramTotalMb: number;
+  status: UpscalerStatus;
+  statusDetail?: string;
+}
+
 export interface NativePlayerState {
   active: boolean;
   item: MediaItem | null;
@@ -285,6 +360,8 @@ export interface NativePlayerState {
   speed: number;
   subDelay: number;
   subScale: number;
+  subText?: string;
+  overlaySubtitles?: boolean;
   tracks: NativeTrack[];
   chapters: NativeChapter[];
   eofReached: boolean;
@@ -303,11 +380,20 @@ export interface NativePlayerState {
     colorGamma: string;
     colorMatrix: string;
     sigPeak: number;
+    outWidth?: number;
+    outHeight?: number;
+    outPrimaries?: string;
+    outGamma?: string;
+    outSigPeak?: number;
     channels: number;
   };
   toneMapping: ToneMappingSettings;
   renderDevice?: RenderDeviceId;
   audioExclusive?: boolean;
+  upscaler: UpscalerSettings;
+  upscalerModels: LocalModelEntry[];
+  upscalerRuntime: UpscalerRuntimeInfo;
+  upscalerTelemetry: UpscalerTelemetry;
 }
 
 declare global {
@@ -325,12 +411,21 @@ declare global {
       openVideoDialog: () => Promise<string | null>;
       openSubtitleDialog: () => Promise<string | null>;
       openFolderDialog: () => Promise<string | null>;
+      selectModelFolderDialog: () => Promise<{ folder: string | null; models: LocalModelEntry[] }>;
+      refreshModelFolder: () => Promise<{ folder: string | null; models: LocalModelEntry[] }>;
+      openModelFolderInExplorer: () => Promise<void>;
+      compileOnnxToEngine: (onnxPath: string) => Promise<{ success: boolean; enginePath?: string; error?: string }>;
+      installTensorRtRuntime: () => Promise<{ success: boolean; error?: string }>;
+      clearTensorRtCache: () => Promise<{ success: boolean }>;
       nativePlay: (payload: { filePath: string; startTimeSec?: number; playlist?: PlaylistEntry[]; item?: MediaItem | null }) => Promise<{ success: boolean; error?: string }>;
       nativeStop: () => Promise<{ success: boolean }>;
       nativeCommand: (command: Array<string | number>) => Promise<{ success: boolean }>;
+      nativeSetProperty: (name: string, value: string | number | boolean) => Promise<{ success: boolean }>;
       nativeSetToneMapping: (settings: Partial<ToneMappingSettings>) => Promise<ToneMappingSettings>;
       nativeSetRenderDevice: (device: RenderDeviceId) => Promise<string>;
       nativeSetAudioExclusive: (enabled: boolean) => Promise<boolean>;
+      nativeSetUpscaler: (settings: Partial<UpscalerSettings>) => Promise<UpscalerSettings>;
+      nativeScreenshot: () => Promise<{ success: boolean; filePath?: string; fileName?: string; width?: number; height?: number; error?: string }>;
       nativeGetState: () => Promise<NativePlayerState>;
       onFullscreenChange: (cb: (isFull: boolean) => void) => () => void;
       onOpenFile: (cb: (filePath: string) => void) => () => void;

@@ -21,14 +21,16 @@ if (!vcvars) {
 const napiInc = path.join(root, 'node_modules', 'node-api-headers', 'include');
 const napiDef = path.join(root, 'node_modules', 'node-api-headers', 'def', 'node_api.def');
 const mpvInc = path.join(root, 'vendor', 'libmpv', 'include');
-const srcFile = path.join(root, 'native', 'luma_native.cpp');
+const ortInc = path.join(root, 'vendor', 'onnxruntime', 'include');
+const srcNative = path.join(root, 'native', 'luma_native.cpp');
+const srcUpscaler = path.join(root, 'native', 'upscaler_stage.cpp');
 const napiLib = path.join(outDir, 'node_api.lib');
 const outNode = path.join(outDir, 'luma_native.node');
 
 const cmd = [
   `call "${vcvars}" x64 >nul`,
   `lib /nologo /DEF:"${napiDef}" /MACHINE:X64 /OUT:"${napiLib}"`,
-  `cl /nologo /O2 /EHsc /std:c++17 /LD /DNODE_GYP_MODULE_NAME=luma_native /I"${napiInc}" /I"${mpvInc}" "${srcFile}" /Fe:"${outNode}" /Fo:"${path.join(outDir, 'luma_native.obj')}" /link "${napiLib}" delayimp.lib user32.lib gdi32.lib /DELAYLOAD:NODE.EXE`,
+  `cl /nologo /O2 /EHsc /std:c++17 /LD /DNODE_GYP_MODULE_NAME=luma_native /I"${napiInc}" /I"${mpvInc}" /I"${ortInc}" "${srcNative}" "${srcUpscaler}" /Fe:"${outNode}" /Fo:"${outDir}/" /link "${napiLib}" delayimp.lib user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib /DELAYLOAD:NODE.EXE`,
 ].join(' && ');
 
 console.log('--- Compiling luma_native.node with MSVC x64 ---');

@@ -49,6 +49,47 @@ const INITIAL_NATIVE_STATE: NativePlayerState = {
     channels: 0,
   },
   toneMapping: TONE_MAPPING_PRESETS[0].settings,
+  upscaler: {
+    engine: 'libplacebo',
+    modelFolder: null,
+    selectedModel: null,
+    refinerModel: null,
+    blendStrength: 100,
+    creativity: 0,
+    dynamicClarity: 0,
+    sharpen: 0,
+    rtxTrueHdr: false,
+    trueHdrChromaTrim: -14,
+    hdrOutputMode: 'auto',
+    downscaleIfOversize: false,
+    maxInputHeight: 0,
+    scaleFactor: 2,
+  },
+  upscalerModels: [],
+  upscalerRuntime: {
+    onnxDirectMlAvailable: false,
+    tensorRtAvailable: false,
+    trtexecAvailable: false,
+    rtxVsrAvailable: false,
+    hdrDisplayDetected: false,
+    hdrDisplayMaxNits: 0,
+    gpuName: '',
+    vramTotalMb: 0,
+  },
+  upscalerTelemetry: {
+    engine: 'libplacebo',
+    backend: 'libplacebo',
+    modelName: '',
+    scaleFactor: 1,
+    precision: 'FP16',
+    inferMs: 0,
+    frameBudgetMs: 41.7,
+    exceedsBudget: false,
+    exceedsMaxShape: false,
+    vramUsedMb: 0,
+    vramTotalMb: 0,
+    status: 'idle',
+  },
 };
 
 export const App: React.FC = () => {
@@ -70,6 +111,7 @@ export const App: React.FC = () => {
   const [detailPlaylist, setDetailPlaylist] = useState<PlaylistEntry[]>([]);
   const [nativeState, setNativeState] = useState<NativePlayerState>(INITIAL_NATIVE_STATE);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [lastUpscalerEngine, setLastUpscalerEngine] = useState<'local-ai' | 'rtx-vsr' | 'libplacebo-neural'>('local-ai');
 
   useEffect(() => {
     document.body.style.background = isOverlay ? 'transparent' : '#0A0A0A';
@@ -139,6 +181,9 @@ export const App: React.FC = () => {
     const unsubState = api.onNativeState((next) => {
       if (next.toneMapping) setToneMapping(next.toneMapping);
       if (next.renderDevice) setRenderDevice(next.renderDevice);
+      if (next.upscaler?.engine && next.upscaler.engine !== 'libplacebo') {
+        setLastUpscalerEngine(next.upscaler.engine);
+      }
       setNativeState((prev) => {
         if (prev.active && !next.active && !isOverlay) {
           fetch('/api/progress')
@@ -228,6 +273,16 @@ export const App: React.FC = () => {
     window.lumaAPI?.nativeSetRenderDevice(device);
   };
 
+  const handleToggleUpscalerFromLibrary = () => {
+    const cur = nativeState.upscaler?.engine || 'libplacebo';
+    if (cur !== 'libplacebo') {
+      setLastUpscalerEngine(cur);
+      window.lumaAPI?.nativeSetUpscaler({ engine: 'libplacebo' });
+    } else {
+      window.lumaAPI?.nativeSetUpscaler({ engine: lastUpscalerEngine });
+    }
+  };
+
   const handleRefreshSingleItem = async (item: MediaItem) => {
     try {
       const res = await fetch('/api/refresh-item', {
@@ -308,6 +363,7 @@ export const App: React.FC = () => {
       progress={progress}
       loading={loading}
       toneMapping={toneMapping}
+      upscaler={nativeState.upscaler}
       renderDevice={renderDevice}
       renderDevices={renderDevices}
       onlineMetadata={onlineMetadata}
@@ -318,6 +374,7 @@ export const App: React.FC = () => {
       onAddFolder={handleAddFolder}
       onRemoveFolder={handleRemoveFolder}
       onUpdateToneMapping={handleUpdateToneMapping}
+      onToggleUpscaler={handleToggleUpscalerFromLibrary}
       onChangeRenderDevice={handleChangeRenderDevice}
       onFetchTvMetadata={handleFetchTvMetadata}
     />

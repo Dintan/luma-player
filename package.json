@@ -40,6 +40,14 @@
       {
         "from": "vendor/libmpv/libmpv-2.dll",
         "to": "libmpv/libmpv-2.dll"
+      },
+      {
+        "from": "vendor/onnxruntime/onnxruntime.dll",
+        "to": "onnxruntime/onnxruntime.dll"
+      },
+      {
+        "from": "vendor/onnxruntime/DirectML.dll",
+        "to": "onnxruntime/DirectML.dll"
       }
     ],
     "win": {

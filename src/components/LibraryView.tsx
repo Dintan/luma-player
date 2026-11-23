@@ -12,6 +12,7 @@ import {
   X,
   Check,
   Globe,
+  Zap,
 } from 'lucide-react';
 import {
   LibraryFolder,
@@ -22,6 +23,7 @@ import {
   RenderDeviceInfo,
   TONE_MAPPING_PRESETS,
   ToneMappingSettings,
+  UpscalerSettings,
   WatchProgressEntry,
 } from '../types/media';
 import {
@@ -42,6 +44,7 @@ interface LibraryViewProps {
   progress: Record<string, WatchProgressEntry>;
   loading: boolean;
   toneMapping: ToneMappingSettings;
+  upscaler?: UpscalerSettings;
   renderDevice: RenderDeviceId;
   renderDevices: RenderDeviceInfo[];
   onlineMetadata: OnlineMetadataCache;
@@ -52,6 +55,7 @@ interface LibraryViewProps {
   onAddFolder: (type: 'movie' | 'tv' | 'other') => void;
   onRemoveFolder: (folderPath: string) => void;
   onUpdateToneMapping: (settings: Partial<ToneMappingSettings>) => void;
+  onToggleUpscaler: () => void;
   onChangeRenderDevice: (device: RenderDeviceId) => void;
   onFetchTvMetadata: (showTitle: string, force?: boolean) => Promise<void>;
 }
@@ -62,6 +66,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   progress,
   loading,
   toneMapping,
+  upscaler,
   renderDevice,
   renderDevices,
   onlineMetadata,
@@ -72,6 +77,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onAddFolder,
   onRemoveFolder,
   onUpdateToneMapping,
+  onToggleUpscaler,
   onChangeRenderDevice,
   onFetchTvMetadata,
 }) => {
@@ -302,6 +308,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               ))}
             </select>
           )}
+          {(() => {
+            const eng = upscaler?.engine || 'libplacebo';
+            const isOn = eng !== 'libplacebo';
+            const tag = eng === 'local-ai' ? 'Local AI' : eng === 'rtx-vsr' ? 'RTX VSR' : eng === 'libplacebo-neural' ? 'Neural' : 'Off';
+            return (
+              <button
+                onClick={onToggleUpscaler}
+                className={`h-8 px-2.5 rounded-[2px] border flex items-center gap-1.5 transition-colors ${
+                  isOn
+                    ? 'bg-[#1C1B19] border-[#E5482E] text-[#EFECE6]'
+                    : 'bg-[#141413] border-[#262523] text-[#8C8880] hover:text-[#EFECE6]'
+                }`}
+                title="Toggle AI Upscaler On / Off before playback"
+              >
+                <Zap className={`w-3.5 h-3.5 ${isOn ? 'text-[#E5482E]' : ''}`} />
+                <span>Upscaler: {tag}</span>
+              </button>
+            );
+          })()}
           <button
             onClick={() => setShowToneModal(true)}
             className="h-8 px-2.5 text-[#8C8880] hover:text-[#EFECE6] flex items-center gap-1.5 transition-colors"

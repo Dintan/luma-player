@@ -23,6 +23,12 @@ import {
   Loader2,
   Cpu,
   Sparkles,
+  Zap,
+  RefreshCw,
+  AlertTriangle,
+  Hammer,
+  Camera,
+  Download,
 } from 'lucide-react';
 import {
   NativePlayerState,
@@ -31,6 +37,8 @@ import {
   RenderDeviceInfo,
   TONE_MAPPING_PRESETS,
   ToneMappingSettings,
+  UpscalerEngineId,
+  UpscalerSettings,
 } from '../types/media';
 import { getSmartToneMappingForMedia } from '../engine/hdrToneMapper';
 import { formatSubCodec, formatTimecode, formatVideoCodec, getItemDisplayTitle } from '../utils/format';
@@ -43,7 +51,7 @@ interface NativePlayerOverlayProps {
   onChangeRenderDevice: (device: RenderDeviceId) => void;
 }
 
-type ActivePanel = 'none' | 'tone' | 'audio' | 'sub' | 'playlist' | 'speed' | 'device';
+type ActivePanel = 'none' | 'tone' | 'upscaler' | 'audio' | 'sub' | 'playlist' | 'speed' | 'device';
 
 const ALGORITHMS: Array<{ id: ToneMappingSettings['algorithm']; label: string }> = [
   { id: 'bt.2446a', label: 'ITU-R BT.2446a (Broadcast Y′CbCr)' },
@@ -108,6 +116,10 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
     window.lumaAPI?.nativeCommand(args);
   }, []);
 
+  const setProp = useCallback((name: string, value: string | number | boolean) => {
+    window.lumaAPI?.nativeSetProperty(name, value);
+  }, []);
+
   const applyTonePatch = useCallback(
     (patch: Partial<ToneMappingSettings>, msg?: string) => {
       window.lumaAPI?.nativeSetToneMapping(patch);
@@ -115,6 +127,24 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
     },
     [showToast],
   );
+
+  const applyUpscalerPatch = useCallback(
+    (patch: Partial<UpscalerSettings>, msg?: string) => {
+      window.lumaAPI?.nativeSetUpscaler(patch);
+      if (msg) showToast(msg);
+    },
+    [showToast],
+  );
+
+  const takeScreenshot = useCallback(async () => {
+    showToast('Capturing rendered frame...');
+    const res = await window.lumaAPI?.nativeScreenshot();
+    if (res?.success) {
+      showToast(`Saved ${res.width}×${res.height} PNG → Pictures\\Luma Screenshots`);
+    } else {
+      showToast(res?.error || 'Screenshot failed');
+    }
+  }, [showToast]);
 
   const smartMatch = useMemo(
     () => (state.item ? getSmartToneMappingForMedia(state.item) : null),
@@ -196,6 +226,16 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
           e.preventDefault();
           setPanel((p) => (p === 'tone' ? 'none' : 'tone'));
           break;
+        case 'u':
+        case 'U':
+          e.preventDefault();
+          setPanel((p) => (p === 'upscaler' ? 'none' : 'upscaler'));
+          break;
+        case 'p':
+        case 'P':
+          e.preventDefault();
+          takeScreenshot();
+          break;
         case 's':
         case 'S':
           e.preventDefault();
@@ -228,7 +268,7 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [cmd, isFullscreen, panel, showToast, state.muted, state.paused, state.volume, wakeHud]);
+  }, [cmd, isFullscreen, panel, showToast, state.muted, state.paused, state.volume, takeScreenshot, wakeHud]);
 
   const progressPct = state.duration > 0 ? Math.min(100, (state.timePos / state.duration) * 100) : 0;
   const displayTitle = state.item
@@ -285,6 +325,26 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
         </div>
       )}
 
+      {/* Razor-Sharp Post-Upscaler Overlay Subtitles (prevents Local AI from warping text) */}
+      {state.overlaySubtitles && state.subText && state.subText.trim().length > 0 && (
+        <div
+          className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-10 max-w-[82vw] text-center px-4 transition-all duration-200 ${
+            hudVisible ? 'bottom-28' : 'bottom-10'
+          }`}
+        >
+          <div
+            className="font-sans font-semibold text-white whitespace-pre-line leading-snug"
+            style={{
+              fontSize: `${Math.round(32 * (state.subScale || 1))}px`,
+              textShadow:
+                '0 2px 6px rgba(0,0,0,0.95), 0 0 3px rgba(0,0,0,0.95), 1px 1px 0 rgba(0,0,0,0.9), -1px -1px 0 rgba(0,0,0,0.9), 1px -1px 0 rgba(0,0,0,0.9), -1px 1px 0 rgba(0,0,0,0.9)',
+            }}
+          >
+            {state.subText}
+          </div>
+        </div>
+      )}
+
       {/* Native D3D11 + libplacebo Telemetry HUD (Tab) */}
       {showStats && (
         <div className="absolute top-16 left-5 z-30 w-[21rem] max-w-[calc(100vw-2.5rem)] max-h-[calc(100vh-10rem)] overflow-y-auto rounded-[2px] bg-[#0A0A0A] border border-[#262523] p-4 text-[11px] text-[#EFECE6] space-y-2 tabular shadow-2xl">
@@ -300,17 +360,76 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
             <span className="text-[#8C8880]">HW Decoder</span>
             <span>{state.telemetry.hwdec || 'd3d11va'} · {state.telemetry.pixelFormat || 'p010'}</span>
             <span className="text-[#8C8880]">Source Codec</span>
-            <span>{state.telemetry.videoCodec} · {state.telemetry.width}×{state.telemetry.height}</span>
+            <span>
+              {state.telemetry.videoCodec} · {state.telemetry.width}×{state.telemetry.height}
+              {(state.telemetry.outWidth ?? 0) > 0 && state.telemetry.outWidth !== state.telemetry.width
+                ? ` → ${state.telemetry.outWidth}×${state.telemetry.outHeight}`
+                : ''}
+            </span>
             <span className="text-[#8C8880]">Render FPS</span>
             <span>{state.telemetry.fps} fps (Dropped {state.telemetry.droppedFrames})</span>
             <span className="text-[#8C8880]">Color Input</span>
-            <span>{state.telemetry.colorPrimaries || 'bt.709'} / {state.telemetry.colorGamma || 'sdr'}</span>
+            <span>
+              {state.telemetry.outPrimaries || state.telemetry.colorPrimaries || 'bt.709'} / {state.telemetry.outGamma || state.telemetry.colorGamma || 'sdr'}
+            </span>
             <span className="text-[#8C8880]">Signal Peak</span>
             <span className="text-[#E5482E]">
-              {state.telemetry.sigPeak ? `${Math.round(state.telemetry.sigPeak * 203)} nits` : 'SDR'}
+              {(state.telemetry.outSigPeak || state.telemetry.sigPeak)
+                ? `${Math.round((state.telemetry.outSigPeak || state.telemetry.sigPeak) * 203)} nits`
+                : 'SDR'}
+            </span>
+            <span className="text-[#8C8880]">Display Mode</span>
+            <span>
+              {state.upscalerRuntime?.hdrDisplayDetected
+                ? `HDR Monitor (${state.upscalerRuntime.hdrDisplayMaxNits || 1000} nits)`
+                : 'SDR Monitor'}
+              {' · '}
+              {state.upscaler?.hdrOutputMode === 'hdr-passthrough'
+                ? 'HDR Pass'
+                : state.upscaler?.hdrOutputMode === 'sdr-tonemap'
+                  ? 'SDR Tone-Map'
+                  : state.upscalerRuntime?.hdrDisplayDetected
+                    ? 'Auto (HDR)'
+                    : 'Auto (SDR)'}
             </span>
             <span className="text-[#8C8880]">Tone Map</span>
             <span>{state.toneMapping.algorithm} · {state.toneMapping.targetPeak} nits</span>
+            <span className="text-[#8C8880]">Upscaler</span>
+            <span className="truncate">
+              {state.upscaler?.engine === 'local-ai'
+                ? state.upscalerTelemetry?.modelName
+                  ? `${state.upscalerTelemetry.backend.includes('TensorRT') ? 'Local TRT' : 'Local DML'}: ${state.upscalerTelemetry.modelName} (${state.upscalerTelemetry.scaleFactor}× ${state.upscalerTelemetry.precision})${state.upscaler.rtxTrueHdr ? ' + TrueHDR' : ''}`
+                  : 'Local AI (No Model)'
+                : state.upscaler?.engine === 'libplacebo-neural'
+                  ? `libplacebo Neural GLSL (${state.upscaler.blendStrength}%)${state.upscaler.rtxTrueHdr ? ' + TrueHDR' : ''}`
+                  : state.upscaler?.engine === 'rtx-vsr'
+                    ? `NVIDIA RTX VSR (${state.upscaler.scaleFactor || 2}×)${state.upscaler.rtxTrueHdr ? ' + TrueHDR' : ''}`
+                    : `libplacebo (Standard)${state.upscaler?.rtxTrueHdr ? ' + TrueHDR' : ''}`}
+            </span>
+            {state.upscaler?.engine === 'local-ai' && (
+              <>
+                <span className="text-[#8C8880]">AI Latency</span>
+                <span className={state.upscalerTelemetry?.exceedsBudget ? 'text-[#E5482E] font-medium' : ''}>
+                  Infer: {(state.upscalerTelemetry?.inferMs ?? 0).toFixed(1)} ms
+                  {state.upscalerTelemetry?.frameBudgetMs ? ` / ${state.upscalerTelemetry.frameBudgetMs.toFixed(1)} ms` : ''}
+                </span>
+                <span className="text-[#8C8880]">Live AI Pass</span>
+                <span className="text-emerald-300">
+                  {state.upscalerTelemetry?.framesProcessed ?? 0} frames
+                  {(state.upscalerTelemetry?.activeInputW ?? 0) > 0
+                    ? ` (${state.upscalerTelemetry.activeInputW}×${state.upscalerTelemetry.activeInputH} in)`
+                    : ''}
+                </span>
+              </>
+            )}
+            {(state.upscalerTelemetry?.vramTotalMb ?? 0) > 0 && (
+              <>
+                <span className="text-[#8C8880]">GPU VRAM</span>
+                <span>
+                  {state.upscalerTelemetry.vramUsedMb} / {state.upscalerTelemetry.vramTotalMb} MB
+                </span>
+              </>
+            )}
             <span className="text-[#8C8880]">Audio Output</span>
             <span>
               {state.audioExclusive ? 'WASAPI Exclusive (Bitstream)' : 'WASAPI Shared'} · {state.telemetry.audioCodec || '—'} ({state.telemetry.channels}ch)
@@ -369,6 +488,20 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
             <span className="hidden md:inline max-w-[110px] truncate">{activeDeviceInfo?.vendor.toUpperCase() || 'GPU'}</span>
           </button>
           <button
+            onClick={() => setPanel((p) => (p === 'upscaler' ? 'none' : 'upscaler'))}
+            className={`h-8 px-2.5 rounded-[2px] border text-xs font-medium flex items-center gap-1.5 transition-colors ${
+              panel === 'upscaler'
+                ? 'bg-[#E5482E] text-[#EFECE6] border-[#E5482E]'
+                : state.upscaler?.engine !== 'libplacebo'
+                  ? 'bg-[#1C1B19] hover:bg-[#262523] text-[#EFECE6] border-[#E5482E]/70'
+                  : 'bg-[#0A0A0A] hover:bg-[#1C1B19] text-[#EFECE6] border-[#262523]'
+            }`}
+            title="Upscaler & Local AI Model (U)"
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Upscaler</span>
+          </button>
+          <button
             onClick={() => setPanel((p) => (p === 'tone' ? 'none' : 'tone'))}
             className={`h-8 px-3 rounded-[2px] border text-xs font-medium flex items-center gap-1.5 transition-colors ${
               panel === 'tone'
@@ -379,6 +512,13 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
           >
             <Sliders className="w-3.5 h-3.5" />
             Tone Map
+          </button>
+          <button
+            onClick={takeScreenshot}
+            className="h-8 w-8 rounded-[2px] border bg-[#0A0A0A] hover:bg-[#1C1B19] text-[#EFECE6] border-[#262523] flex items-center justify-center transition-colors"
+            title="Export Rendered Frame PNG (P)"
+          >
+            <Camera className="w-4 h-4" />
           </button>
           <button
             onClick={() => setShowStats((s) => !s)}
@@ -421,6 +561,503 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
           )}
         </div>
       </header>
+
+      {/* UPSCALER & LOCAL AI MODEL DRAWER */}
+      {panel === 'upscaler' && (() => {
+        const u = state.upscaler || {
+          engine: 'libplacebo' as UpscalerEngineId,
+          modelFolder: null,
+          selectedModel: null,
+          blendStrength: 100,
+          rtxTrueHdr: false,
+          downscaleIfOversize: true,
+        };
+        const rt = state.upscalerRuntime;
+        const tel = state.upscalerTelemetry;
+        const models = state.upscalerModels || [];
+        const selectedEntry = models.find((m) => m.filePath === u.selectedModel) || null;
+        const showCompileBtn = Boolean(
+          selectedEntry && selectedEntry.format === 'onnx' && !selectedEntry.hasMatchingEngine && rt?.trtexecAvailable,
+        );
+
+        const statusBadge = (() => {
+          if (tel?.status === 'compiling') return { label: 'Compiling Engine...', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/50' };
+          if (tel?.status === 'exceeds-budget') return { label: 'Exceeds Frame Budget', cls: 'bg-[#E5482E]/20 text-[#ff8773] border-[#E5482E]/60' };
+          if (tel?.status === 'exceeds-max-shape') return { label: 'Exceeds Max Shape', cls: 'bg-amber-500/20 text-amber-300 border-amber-500/50' };
+          if (tel?.status === 'missing-runtime') return { label: 'Runtime Missing', cls: 'bg-[#E5482E]/20 text-[#ff8773] border-[#E5482E]/60' };
+          if (tel?.status === 'error') return { label: 'Error', cls: 'bg-[#E5482E]/20 text-[#ff8773] border-[#E5482E]/60' };
+          if (tel?.status === 'ready') return { label: 'Ready', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' };
+          return { label: 'Idle', cls: 'bg-[#1C1B19] text-[#8C8880] border-[#262523]' };
+        })();
+
+        const engineOptions: Array<{ id: UpscalerEngineId; label: string; desc: string; disabled?: boolean }> = [
+          { id: 'libplacebo', label: 'libplacebo (Standard)', desc: 'Native GPU spline/ewa_lanczos scaling' },
+          { id: 'libplacebo-neural', label: 'libplacebo Neural GLSL (Fast)', desc: 'Zero-copy GPU detail reconstruction (2–5 ms, 60 fps)' },
+          {
+            id: 'rtx-vsr',
+            label: 'NVIDIA RTX VSR',
+            desc: rt?.rtxVsrAvailable ? 'D3D11VPP hardware super resolution' : 'Requires NVIDIA RTX GPU',
+            disabled: !rt?.rtxVsrAvailable,
+          },
+          {
+            id: 'local-ai',
+            label: 'Local AI Model (Live GPU)',
+            desc: rt?.tensorRtAvailable
+              ? 'Live SwapChain hook · DirectML / TensorRT FP16'
+              : 'Live SwapChain hook · Bundled DirectML GPU (.onnx)',
+          },
+        ];
+
+        return (
+          <aside className="absolute top-16 right-5 bottom-28 z-30 w-80 max-w-[calc(100vw-2.5rem)] rounded-[2px] bg-[#0A0A0A] border border-[#262523] p-4 overflow-y-auto shadow-2xl space-y-4">
+            <div className="flex items-center justify-between pb-2.5 border-b border-[#262523]">
+              <div>
+                <div className="font-sans font-medium text-sm text-[#EFECE6]">Upscaler Engine</div>
+                <div className="text-[11px] text-[#8C8880]">Mutually exclusive · HDR tone map downstream</div>
+              </div>
+              <button onClick={() => setPanel('none')} className="p-1 text-[#8C8880] hover:text-[#EFECE6]">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {engineOptions.map((opt) => {
+                const active = u.engine === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    disabled={opt.disabled}
+                    onClick={() => applyUpscalerPatch({ engine: opt.id }, `Upscaler: ${opt.label}`)}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-[2px] text-left border transition-colors disabled:opacity-40 ${
+                      active
+                        ? 'bg-[#1C1B19] text-[#EFECE6] border-[#E5482E]'
+                        : 'bg-[#141413] text-[#D8D4CC] border-[#262523] hover:border-[#4D4943]'
+                    }`}
+                  >
+                    <div className="min-w-0 pr-2">
+                      <div className="text-xs font-medium truncate">{opt.label}</div>
+                      <div className="text-[10px] text-[#8C8880] truncate">{opt.desc}</div>
+                    </div>
+                    {active && <Check className="w-4 h-4 text-[#E5482E] shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+
+            {u.engine === 'libplacebo-neural' && (
+              <div className="pt-2 border-t border-[#262523] space-y-1.5">
+                <div className="flex justify-between text-[11px] tabular">
+                  <span className="text-[#8C8880]">Reconstruction Strength</span>
+                  <span className="text-[#EFECE6]">{u.blendStrength}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={u.blendStrength}
+                  onChange={(e) => applyUpscalerPatch({ blendStrength: Number(e.target.value) })}
+                  className="w-full luma-slider"
+                />
+              </div>
+            )}
+
+            {(u.engine === 'rtx-vsr' || u.engine === 'local-ai') && (
+              <div className="pt-2 border-t border-[#262523] space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#8C8880]">Upscale Factor</span>
+                  <span className="text-[#EFECE6] tabular">{u.scaleFactor === 4 ? '4×' : '2×'}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {([2, 4] as const).map((sf) => (
+                    <button
+                      key={sf}
+                      onClick={() => applyUpscalerPatch({ scaleFactor: sf }, `Upscale: ${sf}×`)}
+                      className={`py-1.5 rounded-[2px] text-xs font-medium border transition-colors ${
+                        (u.scaleFactor || 2) === sf
+                          ? 'bg-[#1C1B19] text-[#EFECE6] border-[#E5482E]'
+                          : 'bg-[#141413] text-[#8C8880] border-[#262523] hover:text-[#EFECE6]'
+                      }`}
+                    >
+                      {sf}× Scale
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="pt-2 border-t border-[#262523] space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-[#8C8880]">Display Output</span>
+                <span className="text-[#EFECE6]">
+                  {rt?.hdrDisplayDetected ? `HDR (${rt.hdrDisplayMaxNits || 1000}n)` : 'SDR Monitor'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1">
+                {(
+                  [
+                    ['auto', 'Auto Detect'],
+                    ['sdr-tonemap', 'SDR Tone-Map'],
+                    ['hdr-passthrough', 'HDR Pass'],
+                  ] as const
+                ).map(([modeId, modeLabel]) => (
+                  <button
+                    key={modeId}
+                    onClick={() => applyUpscalerPatch({ hdrOutputMode: modeId }, `Display: ${modeLabel}`)}
+                    className={`py-1.5 px-1 rounded-[2px] text-[10px] font-medium border transition-colors ${
+                      (u.hdrOutputMode || 'auto') === modeId
+                        ? 'bg-[#1C1B19] text-[#EFECE6] border-[#E5482E]'
+                        : 'bg-[#141413] text-[#8C8880] border-[#262523] hover:text-[#EFECE6]'
+                    }`}
+                  >
+                    {modeLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {rt?.rtxVsrAvailable && (
+              <div className="pt-2 border-t border-[#262523] space-y-2">
+                <label className="flex items-center justify-between py-2 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] cursor-pointer">
+                  <div className="pr-2">
+                    <div className="text-xs font-medium text-[#EFECE6]">RTX Video HDR (SDR → HDR)</div>
+                    <div className="text-[10px] text-[#8C8880]">Expands SDR into HDR for libplacebo tuning (auto-skipped on native HDR)</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(u.rtxTrueHdr)}
+                    onChange={(e) => applyUpscalerPatch({ rtxTrueHdr: e.target.checked })}
+                    className="accent-[#E5482E] w-4 h-4 shrink-0"
+                  />
+                </label>
+                {u.rtxTrueHdr && (
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] tabular">
+                      <span className="text-[#8C8880]">TrueHDR Chroma Trim (SDR→HDR→SDR)</span>
+                      <span className="text-[#EFECE6]">{u.trueHdrChromaTrim ?? -14}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-30}
+                      max={0}
+                      step={1}
+                      value={u.trueHdrChromaTrim ?? -14}
+                      onChange={(e) => applyUpscalerPatch({ trueHdrChromaTrim: Number(e.target.value) })}
+                      className="w-full luma-slider"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {u.engine === 'local-ai' && (
+              <div className="pt-3 border-t border-[#262523] space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-[#EFECE6]">Local AI Model</span>
+                  <span className={`px-2 py-0.5 rounded-[2px] border text-[10px] font-medium ${statusBadge.cls}`}>
+                    {statusBadge.label}
+                  </span>
+                </div>
+
+                {rt?.rtxVsrAvailable && (
+                  <div className="p-2.5 rounded-[2px] bg-[#141413] border border-[#262523] space-y-2">
+                    {rt.tensorRtAvailable ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-medium text-emerald-300">
+                            TensorRT FP16 Active {rt.trtVersion ? `(v${rt.trtVersion})` : ''}
+                          </div>
+                          <div className="text-[9px] text-[#8C8880] truncate">
+                            Engine cache keyed to GPU + driver {rt.driverVersion || ''}
+                          </div>
+                        </div>
+                        <button
+                          onClick={async () => {
+                            await window.lumaAPI?.clearTensorRtCache();
+                            showToast('Cleared TensorRT engine cache');
+                          }}
+                          className="px-2 py-1 rounded-[2px] bg-[#1C1B19] hover:bg-[#262523] text-[10px] text-[#D8D4CC] shrink-0"
+                        >
+                          Clear Cache
+                        </button>
+                      </div>
+                    ) : rt.trtDownloadProgress ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[10px] text-[#EFECE6]">
+                          <span className="truncate pr-2">{rt.trtDownloadProgress.detail}</span>
+                          <span className="tabular shrink-0">{rt.trtDownloadProgress.percent}%</span>
+                        </div>
+                        <div className="w-full h-1.5 bg-[#262523] overflow-hidden">
+                          <div
+                            className="h-full bg-[#E5482E] transition-all duration-200"
+                            style={{ width: `${Math.min(100, Math.max(2, rt.trtDownloadProgress.percent))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] text-[#A8A39B]">
+                          Using bundled DirectML GPU. Enable official NVIDIA TensorRT FP16 runtime for 2.5–4× faster inference.
+                        </div>
+                        <button
+                          onClick={async () => {
+                            showToast('Downloading official NVIDIA TensorRT runtime...');
+                            const res = await window.lumaAPI?.installTensorRtRuntime();
+                            if (res?.success) showToast('TensorRT FP16 Accelerator Ready!');
+                            else if (res?.error) showToast(res.error.slice(0, 70));
+                          }}
+                          className="w-full h-7 px-2.5 rounded-[2px] bg-[#1C1B19] hover:bg-[#262523] border border-[#E5482E]/70 text-[11px] font-medium text-[#EFECE6] flex items-center justify-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5 text-[#E5482E]" />
+                          Enable TensorRT Accelerator (2.5–4× Faster)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {!u.modelFolder ? (
+                  <div className="p-3 rounded-[2px] bg-[#141413] border border-dashed border-[#34322F] text-center space-y-2.5">
+                    <div className="text-[11px] text-[#A8A39B]">
+                      No model folder configured. Luma never scans your drives automatically.
+                    </div>
+                    <button
+                      onClick={async () => {
+                        const res = await window.lumaAPI?.selectModelFolderDialog();
+                        if (res?.folder) showToast(`Model folder set (${res.models.length} found)`);
+                      }}
+                      className="w-full h-8 px-3 rounded-[2px] bg-[#E5482E] hover:bg-[#ef563d] text-xs font-medium text-[#EFECE6] flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Add Model Folder
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-[2px] bg-[#141413] border border-[#262523]">
+                      <span className="text-[10px] text-[#A8A39B] truncate" title={u.modelFolder}>
+                        {u.modelFolder}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          onClick={async () => {
+                            const res = await window.lumaAPI?.refreshModelFolder();
+                            showToast(`Refreshed (${res?.models.length ?? 0} models)`);
+                          }}
+                          className="p-1 rounded-[2px] hover:bg-[#1C1B19] text-[#A8A39B] hover:text-[#EFECE6]"
+                          title="Refresh folder (top-level .engine / .onnx)"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={() => window.lumaAPI?.openModelFolderInExplorer()}
+                          className="p-1 rounded-[2px] hover:bg-[#1C1B19] text-[#A8A39B] hover:text-[#EFECE6]"
+                          title="Open folder in Explorer"
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={async () => {
+                            const res = await window.lumaAPI?.selectModelFolderDialog();
+                            if (res?.folder) showToast(`Folder updated (${res.models.length} models)`);
+                          }}
+                          className="px-1.5 py-0.5 rounded-[2px] bg-[#1C1B19] hover:bg-[#262523] text-[10px] text-[#EFECE6]"
+                        >
+                          Change
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#8C8880]">Model (.onnx / .engine)</label>
+                      {models.length === 0 ? (
+                        <div className="px-2.5 py-2 rounded-[2px] bg-[#141413] border border-[#262523] text-[11px] text-[#8C8880]">
+                          No `.onnx` or `.engine` files found in top-level folder. Click Refresh after adding weights.
+                        </div>
+                      ) : (
+                        <select
+                          value={u.selectedModel || ''}
+                          onChange={(e) =>
+                            applyUpscalerPatch(
+                              { selectedModel: e.target.value || null },
+                              e.target.value ? 'Loading AI model...' : 'Model unloaded',
+                            )
+                          }
+                          className="w-full h-8 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] text-xs text-[#EFECE6] focus:outline-none focus:border-[#E5482E]"
+                        >
+                          <option value="" className="bg-[#141413]">
+                            — Select Model —
+                          </option>
+                          {models.map((m) => (
+                            <option key={m.filePath} value={m.filePath} className="bg-[#141413]">
+                              {m.fileName} ({(m.sizeBytes / (1024 * 1024)).toFixed(1)} MB)
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    {showCompileBtn && selectedEntry && (
+                      <button
+                        disabled={tel?.status === 'compiling'}
+                        onClick={async () => {
+                          showToast('Compiling FP16 TensorRT engine...');
+                          const res = await window.lumaAPI?.compileOnnxToEngine(selectedEntry.filePath);
+                          if (res?.success) showToast('Compiled .engine ready');
+                          else if (res?.error) showToast(res.error.slice(0, 60));
+                        }}
+                        className="w-full h-8 px-2.5 rounded-[2px] bg-[#1C1B19] hover:bg-[#262523] border border-[#E5482E]/70 text-xs text-[#EFECE6] flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Hammer className="w-3.5 h-3.5 text-[#E5482E]" />
+                        Compile FP16 .engine (540p maxShape)
+                      </button>
+                    )}
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between text-[11px] tabular">
+                        <span className="text-[#8C8880]">Strength / Resemblance</span>
+                        <span className="text-[#EFECE6]">{u.blendStrength}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={u.blendStrength}
+                        onChange={(e) => applyUpscalerPatch({ blendStrength: Number(e.target.value) })}
+                        className="w-full luma-slider"
+                      />
+                    </div>
+
+                    <div className="pt-2 border-t border-[#262523] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-[#EFECE6]">Clarity Creative Pass</span>
+                        {((u.creativity ?? 0) > 0 || (u.dynamicClarity ?? 0) > 0 || (u.sharpen ?? 0) > 0) && (
+                          <button
+                            onClick={() => applyUpscalerPatch({ creativity: 0, dynamicClarity: 0, sharpen: 0 }, 'Clarity Reset')}
+                            className="text-[10px] text-[#E5482E] hover:underline flex items-center gap-1"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-[#8C8880]">Stage 2 Creative Refiner (1× Sidecar .onnx)</label>
+                        <select
+                          value={u.refinerModel || ''}
+                          onChange={(e) =>
+                            applyUpscalerPatch(
+                              { refinerModel: e.target.value || null },
+                              e.target.value ? 'Loading 1× Creative Refiner...' : 'Refiner Off',
+                            )
+                          }
+                          className="w-full h-8 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] text-xs text-[#EFECE6] focus:outline-none focus:border-[#E5482E]"
+                        >
+                          <option value="" className="bg-[#141413]">None (HLSL Clarity Pass Only)</option>
+                          {models
+                            .filter((m) => m.format === 'onnx')
+                            .map((m) => (
+                              <option key={m.filePath} value={m.filePath} className="bg-[#141413]">
+                                {m.fileName}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular">
+                          <span className="text-[#8C8880]">Creativity (Refiner + Detail)</span>
+                          <span className="text-[#EFECE6]">{u.creativity ?? 0}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={u.creativity ?? 0}
+                          onChange={(e) => applyUpscalerPatch({ creativity: Number(e.target.value) })}
+                          className="w-full luma-slider"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular">
+                          <span className="text-[#8C8880]">Dynamic (Local Micro-Contrast)</span>
+                          <span className="text-[#EFECE6]">{u.dynamicClarity ?? 0}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={u.dynamicClarity ?? 0}
+                          onChange={(e) => applyUpscalerPatch({ dynamicClarity: Number(e.target.value) })}
+                          className="w-full luma-slider"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex justify-between text-[11px] tabular">
+                          <span className="text-[#8C8880]">Sharpen (Halo-Clamped CAS)</span>
+                          <span className="text-[#EFECE6]">{u.sharpen ?? 0}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={u.sharpen ?? 0}
+                          onChange={(e) => applyUpscalerPatch({ sharpen: Number(e.target.value) })}
+                          className="w-full luma-slider"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[#8C8880]">AI Input Resolution</label>
+                      <select
+                        value={typeof u.maxInputHeight === 'number' ? u.maxInputHeight : 0}
+                        onChange={(e) => {
+                          const val = Number(e.target.value);
+                          applyUpscalerPatch({
+                            downscaleIfOversize: val > 0,
+                            maxInputHeight: val,
+                          });
+                        }}
+                        className="w-full h-8 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] text-xs text-[#EFECE6] focus:outline-none focus:border-[#E5482E]"
+                      >
+                        <option value={0} className="bg-[#141413]">Native (Full Frame · Tiled, No Downscale)</option>
+                        <option value={540} className="bg-[#141413]">540p Cap (960×540)</option>
+                        <option value={360} className="bg-[#141413]">360p Cap (640×360)</option>
+                        <option value={270} className="bg-[#141413]">270p Fast (480×270)</option>
+                        <option value={180} className="bg-[#141413]">180p Ultra-Fast (320×180)</option>
+                      </select>
+                    </div>
+
+                    <label className="flex items-center justify-between py-2 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] cursor-pointer">
+                      <div className="pr-2">
+                        <div className="text-xs font-medium text-[#EFECE6]">Auto-bypass on 4K sources</div>
+                        <div className="text-[10px] text-[#8C8880]">Keep native 4K movies pure libplacebo</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={u.autoBypass4k !== false}
+                        onChange={(e) => applyUpscalerPatch({ autoBypass4k: e.target.checked })}
+                        className="accent-[#E5482E] w-4 h-4 shrink-0"
+                      />
+                    </label>
+
+                    {tel?.statusDetail && (
+                      <div className="flex items-start gap-2 p-2.5 rounded-[2px] bg-[#2A1410] border border-[#E5482E]/60 text-[11px] text-[#EFECE6]">
+                        <AlertTriangle className="w-3.5 h-3.5 text-[#E5482E] shrink-0 mt-0.5" />
+                        <span className="leading-snug">{tel.statusDetail}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </aside>
+        );
+      })()}
 
       {/* RENDER DEVICE DRAWER */}
       {panel === 'device' && (
@@ -744,7 +1381,7 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
                 <button
                   key={t.id}
                   onClick={() => {
-                    cmd(['set_property', 'aid', t.id]);
+                    setProp('aid', t.id);
                     showToast(`Audio: ${t.title || t.lang || `Track ${t.id}`}`);
                     setPanel('none');
                   }}
@@ -783,7 +1420,7 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
             <div className="max-h-52 overflow-y-auto space-y-0.5">
               <button
                 onClick={() => {
-                  cmd(['set_property', 'sid', 'no']);
+                  setProp('sid', 'no');
                   showToast('Subtitles Off');
                   setPanel('none');
                 }}
@@ -798,7 +1435,7 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
                 <button
                   key={t.id}
                   onClick={() => {
-                    cmd(['set_property', 'sid', t.id]);
+                    setProp('sid', t.id);
                     showToast(`Sub: ${t.title || t.lang || `Track ${t.id}`}`);
                     setPanel('none');
                   }}
@@ -843,7 +1480,7 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
               <button
                 key={sp}
                 onClick={() => {
-                  cmd(['set_property', 'speed', sp]);
+                  setProp('speed', sp);
                   showToast(`Speed ${sp}x`);
                   setPanel('none');
                 }}
@@ -938,8 +1575,8 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
                 max={150}
                 value={state.muted ? 0 : state.volume}
                 onChange={(e) => {
-                  if (state.muted) cmd(['set_property', 'mute', 'no']);
-                  cmd(['set_property', 'volume', Number(e.target.value)]);
+                  if (state.muted) setProp('mute', 'no');
+                  setProp('volume', Number(e.target.value));
                 }}
                 className="w-20 luma-slider"
               />

@@ -14,14 +14,23 @@ contextBridge.exposeInMainWorld('lumaAPI', {
   openVideoDialog: () => ipcRenderer.invoke('dialog:open-video'),
   openSubtitleDialog: () => ipcRenderer.invoke('dialog:open-subtitle'),
   openFolderDialog: () => ipcRenderer.invoke('dialog:open-folder'),
+  selectModelFolderDialog: () => ipcRenderer.invoke('dialog:select-model-folder'),
+  refreshModelFolder: () => ipcRenderer.invoke('native:refresh-models'),
+  openModelFolderInExplorer: () => ipcRenderer.invoke('native:open-model-folder'),
+  compileOnnxToEngine: (onnxPath) => ipcRenderer.invoke('native:compile-onnx', onnxPath),
+  installTensorRtRuntime: () => ipcRenderer.invoke('native:install-trt'),
+  clearTensorRtCache: () => ipcRenderer.invoke('native:clear-trt-cache'),
 
   // Native C++ D3D11 + libplacebo Engine API
   nativePlay: (payload) => ipcRenderer.invoke('native:play', payload),
   nativeStop: () => ipcRenderer.invoke('native:stop'),
   nativeCommand: (command) => ipcRenderer.invoke('native:command', command),
+  nativeSetProperty: (name, value) => ipcRenderer.invoke('native:set-property', name, value),
   nativeSetToneMapping: (settings) => ipcRenderer.invoke('native:tone-mapping', settings),
   nativeSetRenderDevice: (device) => ipcRenderer.invoke('native:render-device', device),
   nativeSetAudioExclusive: (enabled) => ipcRenderer.invoke('native:audio-exclusive', enabled),
+  nativeSetUpscaler: (settings) => ipcRenderer.invoke('native:upscaler', settings),
+  nativeScreenshot: () => ipcRenderer.invoke('native:screenshot'),
   nativeGetState: () => ipcRenderer.invoke('native:state'),
 
   onFullscreenChange: (cb) => {

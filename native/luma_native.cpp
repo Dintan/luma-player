@@ -4,6 +4,7 @@
 #include <delayimp.h>
 #include <node_api.h>
 #include <mpv/client.h>
+#include "upscaler_stage.h"
 
 #include <atomic>
 #include <cstring>
@@ -95,6 +96,7 @@ struct NativeEventPayload {
 };
 
 static MpvApi g_mpv;
+static UpscalerStage g_upscaler;
 static mpv_handle* g_ctx = nullptr;
 static HWND g_parentHwnd = nullptr;
 static HWND g_videoHwnd = nullptr;
@@ -164,6 +166,7 @@ static void callJsCallback(napi_env env, napi_value jsCb, void*, void* data) {
 }
 
 static void eventLoop() {
+  int curOsdW = 0, curOsdH = 0, curMl = 0, curMr = 0, curMt = 0, curMb = 0;
   while (g_running.load()) {
     mpv_handle* ctx = nullptr;
     {
@@ -184,6 +187,25 @@ static void eventLoop() {
     if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
       auto* prop = static_cast<mpv_event_property*>(ev->data);
       if (!prop || !prop->name) continue;
+
+      // Keep UpscalerStage's active video rect in exact pixel sync with libmpv's black-bar margins
+      if (std::strncmp(prop->name, "osd-dimensions/", 15) == 0) {
+        int v = 0;
+        if (prop->format == MPV_FORMAT_STRING && prop->data) {
+          const char* s = *static_cast<char**>(prop->data);
+          if (s) v = std::atoi(s);
+        }
+        const char* sub = prop->name + 15;
+        if (std::strcmp(sub, "w") == 0) curOsdW = v;
+        else if (std::strcmp(sub, "h") == 0) curOsdH = v;
+        else if (std::strcmp(sub, "ml") == 0) curMl = v;
+        else if (std::strcmp(sub, "mr") == 0) curMr = v;
+        else if (std::strcmp(sub, "mt") == 0) curMt = v;
+        else if (std::strcmp(sub, "mb") == 0) curMb = v;
+        g_upscaler.setVideoMargins(curOsdW, curOsdH, curMl, curMr, curMt, curMb);
+        continue;
+      }
+
       auto* p = new NativeEventPayload();
       p->type = "prop";
       p->name = prop->name;
@@ -313,6 +335,10 @@ static napi_value Init(napi_env env, napi_callback_info info) {
     return nullptr;
   }
 
+  // Install DXGI SwapChain Present/Present1 hook scoped strictly to g_videoHwnd
+  // so local ONNX DirectML models can upscale live frames in-place.
+  g_upscaler.installSwapChainHook(g_videoHwnd);
+
   napi_value cbName;
   napi_create_string_utf8(env, "LumaMpvEvent", NAPI_AUTO_LENGTH, &cbName);
   napi_create_threadsafe_function(env, args[2], nullptr, cbName, 0, 1, nullptr, nullptr, nullptr, callJsCallback, &g_tsfn);
@@ -327,6 +353,7 @@ static napi_value Init(napi_env env, napi_callback_info info) {
   // Configure true 10-bit -> 16-bit float libplacebo + D3D11VA + WASAPI pipeline
   g_mpv.set_option_string(g_ctx, "idle", "yes");
   g_mpv.set_option_string(g_ctx, "keep-open", "yes");
+  g_mpv.set_option_string(g_ctx, "reset-on-next-file", "pause");
   g_mpv.set_option_string(g_ctx, "osc", "no");
   g_mpv.set_option_string(g_ctx, "osd-bar", "no");
   g_mpv.set_option_string(g_ctx, "osd-level", "0");
@@ -338,6 +365,10 @@ static napi_value Init(napi_env env, napi_callback_info info) {
   g_mpv.set_option_string(g_ctx, "gpu-api", "d3d11");
   g_mpv.set_option_string(g_ctx, "hwdec", "d3d11va");
   g_mpv.set_option_string(g_ctx, "d3d11-exclusive-fs", "no");
+  g_mpv.set_option_string(g_ctx, "d3d11-sync-interval", "0");
+  g_mpv.set_option_string(g_ctx, "video-sync", "audio");
+  g_mpv.set_option_string(g_ctx, "initial-audio-sync", "yes");
+  g_mpv.set_option_string(g_ctx, "hr-seek", "yes");
   g_mpv.set_option_string(g_ctx, "ao", "wasapi");
 
   // libplacebo HDR-to-SDR defaults (16-bit float linear light + dynamic peak + DoVi/HDR10+)
@@ -370,11 +401,16 @@ static napi_value Init(napi_env env, napi_callback_info info) {
 
   const char* observed[] = {
     "pause", "time-pos", "duration", "volume", "mute", "speed",
-    "sub-delay", "sub-scale", "track-list", "chapter-list",
+    "sub-delay", "sub-scale", "sub-text", "track-list", "chapter-list",
     "eof-reached", "paused-for-cache", "video-codec", "audio-codec-name",
     "hwdec-current", "current-vo", "video-params/w", "video-params/h",
     "video-params/pixelformat", "video-params/primaries", "video-params/gamma",
-    "video-params/colormatrix", "video-params/sig-peak", "estimated-vf-fps",
+    "video-params/colormatrix", "video-params/sig-peak",
+    "video-out-params/w", "video-out-params/h", "video-out-params/primaries",
+    "video-out-params/gamma", "video-out-params/sig-peak",
+    "osd-dimensions/w", "osd-dimensions/h",
+    "osd-dimensions/ml", "osd-dimensions/mr", "osd-dimensions/mt", "osd-dimensions/mb",
+    "estimated-vf-fps",
     "frame-drop-count", "audio-params/channel-count", "aid", "sid"
   };
 
@@ -435,6 +471,7 @@ static napi_value SetVisible(napi_env env, napi_callback_info info) {
           HWND_TOP,
           0, 0, w, h,
           SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      UpdateWindow(g_videoHwnd);
     } else {
       ShowWindow(g_videoHwnd, SW_HIDE);
     }
@@ -554,7 +591,207 @@ static napi_value SyncOverlay(napi_env env, napi_callback_info info) {
   return undef;
 }
 
+static napi_value buildTelemetryJsObj(napi_env env, const UpscalerTelemetry& t) {
+  napi_value obj;
+  napi_create_object(env, &obj);
+  auto setStr = [&](const char* k, const std::string& v) {
+    napi_value val;
+    napi_create_string_utf8(env, v.c_str(), v.size(), &val);
+    napi_set_named_property(env, obj, k, val);
+  };
+  auto setNum = [&](const char* k, double v) {
+    napi_value val;
+    napi_create_double(env, v, &val);
+    napi_set_named_property(env, obj, k, val);
+  };
+  auto setBool = [&](const char* k, bool v) {
+    napi_value val;
+    napi_get_boolean(env, v, &val);
+    napi_set_named_property(env, obj, k, val);
+  };
+
+  setStr("engine", t.engine);
+  setStr("backend", t.backend);
+  setStr("modelName", t.modelName);
+  setNum("scaleFactor", static_cast<double>(t.scaleFactor));
+  setStr("precision", t.precision);
+  setNum("inferMs", t.inferMs);
+  setNum("frameBudgetMs", t.frameBudgetMs);
+  setBool("exceedsBudget", t.exceedsBudget);
+  setBool("exceedsMaxShape", t.exceedsMaxShape);
+  setNum("framesProcessed", static_cast<double>(t.framesProcessed));
+  setNum("activeInputW", static_cast<double>(t.activeInputW));
+  setNum("activeInputH", static_cast<double>(t.activeInputH));
+  setNum("vramUsedMb", static_cast<double>(t.vramUsedMb));
+  setNum("vramTotalMb", static_cast<double>(t.vramTotalMb));
+  setStr("status", t.status);
+  setStr("statusDetail", t.statusDetail);
+  return obj;
+}
+
+static napi_value UpscalerProbe(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  std::wstring ortDir = (argc >= 1) ? utf8ToWide(getNapiString(env, args[0])) : L"";
+  std::wstring trtDir = (argc >= 2) ? utf8ToWide(getNapiString(env, args[1])) : L"";
+
+  UpscalerRuntimeInfo rt = g_upscaler.probeRuntime(ortDir, trtDir);
+  napi_value obj;
+  napi_create_object(env, &obj);
+
+  napi_value v;
+  napi_get_boolean(env, rt.onnxDirectMlAvailable, &v);
+  napi_set_named_property(env, obj, "onnxDirectMlAvailable", v);
+  napi_get_boolean(env, rt.tensorRtAvailable, &v);
+  napi_set_named_property(env, obj, "tensorRtAvailable", v);
+  napi_get_boolean(env, rt.trtexecAvailable, &v);
+  napi_set_named_property(env, obj, "trtexecAvailable", v);
+  napi_create_string_utf8(env, rt.trtexecPath.c_str(), rt.trtexecPath.size(), &v);
+  napi_set_named_property(env, obj, "trtexecPath", v);
+  napi_get_boolean(env, rt.rtxVsrAvailable, &v);
+  napi_set_named_property(env, obj, "rtxVsrAvailable", v);
+  napi_get_boolean(env, rt.hdrDisplayDetected, &v);
+  napi_set_named_property(env, obj, "hdrDisplayDetected", v);
+  napi_create_double(env, rt.hdrDisplayMaxNits, &v);
+  napi_set_named_property(env, obj, "hdrDisplayMaxNits", v);
+  napi_create_string_utf8(env, rt.gpuName.c_str(), rt.gpuName.size(), &v);
+  napi_set_named_property(env, obj, "gpuName", v);
+  napi_create_string_utf8(env, rt.driverVersion.c_str(), rt.driverVersion.size(), &v);
+  napi_set_named_property(env, obj, "driverVersion", v);
+  napi_create_double(env, static_cast<double>(rt.vramTotalMb), &v);
+  napi_set_named_property(env, obj, "vramTotalMb", v);
+  napi_create_double(env, static_cast<double>(rt.vramUsedMb), &v);
+  napi_set_named_property(env, obj, "vramUsedMb", v);
+  return obj;
+}
+
+static napi_value UpscalerSetEngine(napi_env env, napi_callback_info info) {
+  size_t argc = 6;
+  napi_value args[6];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc >= 1) {
+    std::string engine = getNapiString(env, args[0]);
+    double blend = 1.0, creativity = 0.0, dynamicClarity = 0.0, sharpen = 0.0;
+    int32_t maxInputH = 270;
+    if (argc >= 2) napi_get_value_double(env, args[1], &blend);
+    if (argc >= 3) napi_get_value_int32(env, args[2], &maxInputH);
+    if (argc >= 4) napi_get_value_double(env, args[3], &creativity);
+    if (argc >= 5) napi_get_value_double(env, args[4], &dynamicClarity);
+    if (argc >= 6) napi_get_value_double(env, args[5], &sharpen);
+    g_upscaler.setEngineMode(
+        engine,
+        static_cast<float>(blend),
+        maxInputH,
+        static_cast<float>(creativity),
+        static_cast<float>(dynamicClarity),
+        static_cast<float>(sharpen));
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value UpscalerLoadModel(napi_env env, napi_callback_info info) {
+  size_t argc = 6;
+  napi_value args[6];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  std::string modelPath = (argc >= 1) ? getNapiString(env, args[0]) : "";
+  int32_t w = 0, h = 0, maxInputH = 270;
+  double fps = 23.976;
+  std::string trtCacheDir;
+  if (argc >= 2) napi_get_value_int32(env, args[1], &w);
+  if (argc >= 3) napi_get_value_int32(env, args[2], &h);
+  if (argc >= 4) napi_get_value_double(env, args[3], &fps);
+  if (argc >= 5) napi_get_value_int32(env, args[4], &maxInputH);
+  if (argc >= 6) trtCacheDir = getNapiString(env, args[5]);
+
+  UpscalerTelemetry tel = g_upscaler.loadModel(modelPath, w, h, fps, maxInputH, trtCacheDir);
+  return buildTelemetryJsObj(env, tel);
+}
+
+static napi_value UpscalerUnloadModel(napi_env env, napi_callback_info) {
+  g_upscaler.unloadModel();
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value UpscalerLoadRefiner(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  std::string path = (argc >= 1) ? getNapiString(env, args[0]) : "";
+  std::string cacheDir = (argc >= 2) ? getNapiString(env, args[1]) : "";
+  g_upscaler.loadRefinerModel(path, cacheDir);
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value UpscalerUnloadRefiner(napi_env env, napi_callback_info) {
+  g_upscaler.unloadRefinerModel();
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value UpscalerGetTelemetry(napi_env env, napi_callback_info info) {
+  size_t argc = 4;
+  napi_value args[4];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  int32_t w = 0, h = 0, maxInputH = 270;
+  double fps = 23.976;
+  if (argc >= 1) napi_get_value_int32(env, args[0], &w);
+  if (argc >= 2) napi_get_value_int32(env, args[1], &h);
+  if (argc >= 3) napi_get_value_double(env, args[2], &fps);
+  if (argc >= 4) napi_get_value_int32(env, args[3], &maxInputH);
+
+  UpscalerTelemetry tel = g_upscaler.getTelemetry(w, h, fps, maxInputH);
+  return buildTelemetryJsObj(env, tel);
+}
+
+static napi_value ArmScreenshot(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value args[1];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  bool forceFresh = false;
+  if (argc >= 1) {
+    napi_get_value_bool(env, args[0], &forceFresh);
+  }
+  g_upscaler.armScreenshot(forceFresh);
+  if (g_videoHwnd) {
+    InvalidateRect(g_videoHwnd, nullptr, FALSE);
+  }
+  napi_value undef;
+  napi_get_undefined(env, &undef);
+  return undef;
+}
+
+static napi_value PollScreenshot(napi_env env, napi_callback_info) {
+  std::vector<uint8_t> bgra;
+  int w = 0, h = 0;
+  if (!g_upscaler.pollScreenshot(bgra, w, h) || bgra.empty()) {
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    return nullVal;
+  }
+
+  napi_value obj;
+  napi_create_object(env, &obj);
+  napi_value vw, vh, vbuf;
+  napi_create_int32(env, w, &vw);
+  napi_create_int32(env, h, &vh);
+  void* dst = nullptr;
+  napi_create_buffer_copy(env, bgra.size(), bgra.data(), &dst, &vbuf);
+  napi_set_named_property(env, obj, "width", vw);
+  napi_set_named_property(env, obj, "height", vh);
+  napi_set_named_property(env, obj, "bgra", vbuf);
+  return obj;
+}
+
 static napi_value Destroy(napi_env env, napi_callback_info) {
+  g_upscaler.shutdown();
   cleanupNative();
   napi_value undef;
   napi_get_undefined(env, &undef);
@@ -571,6 +808,15 @@ static napi_value InitModule(napi_env env, napi_value exports) {
     {"getProperty", nullptr, GetProperty, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"beginWindowDrag", nullptr, BeginWindowDrag, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"syncOverlay", nullptr, SyncOverlay, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerProbe", nullptr, UpscalerProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerSetEngine", nullptr, UpscalerSetEngine, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerLoadModel", nullptr, UpscalerLoadModel, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerUnloadModel", nullptr, UpscalerUnloadModel, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerLoadRefiner", nullptr, UpscalerLoadRefiner, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerUnloadRefiner", nullptr, UpscalerUnloadRefiner, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"upscalerGetTelemetry", nullptr, UpscalerGetTelemetry, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"armScreenshot", nullptr, ArmScreenshot, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"pollScreenshot", nullptr, PollScreenshot, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"destroy", nullptr, Destroy, nullptr, nullptr, nullptr, napi_default, nullptr},
   };
   napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

@@ -1024,7 +1024,9 @@ export const NativePlayerOverlay: React.FC<NativePlayerOverlayProps> = ({
                         }}
                         className="w-full h-8 px-2.5 rounded-[2px] bg-[#141413] border border-[#262523] text-xs text-[#EFECE6] focus:outline-none focus:border-[#E5482E]"
                       >
-                        <option value={0} className="bg-[#141413]">Native (Full Frame · Tiled, No Downscale)</option>
+                        <option value={0} className="bg-[#141413]">True Native (Full Frame · 4K→8K Tiled)</option>
+                        <option value={1080} className="bg-[#141413]">1080p Cap (1920×1080)</option>
+                        <option value={720} className="bg-[#141413]">720p Cap (1280×720)</option>
                         <option value={540} className="bg-[#141413]">540p Cap (960×540)</option>
                         <option value={360} className="bg-[#141413]">360p Cap (640×360)</option>
                         <option value={270} className="bg-[#141413]">270p Fast (480×270)</option>

@@ -188,6 +188,12 @@ static void eventLoop() {
       auto* prop = static_cast<mpv_event_property*>(ev->data);
       if (!prop || !prop->name) continue;
 
+      // Notify UpscalerStage whenever libmpv advances to a new decoded video frame
+      if (std::strcmp(prop->name, "estimated-frame-number") == 0) {
+        g_upscaler.notifyVideoFrame();
+        continue;
+      }
+
       // Keep UpscalerStage's active video rect in exact pixel sync with libmpv's black-bar margins
       if (std::strncmp(prop->name, "osd-dimensions/", 15) == 0) {
         int v = 0;
@@ -228,11 +234,14 @@ static void eventLoop() {
         delete p;
       }
     } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
+      g_upscaler.notifyVideoFrame();
       auto* p = new NativeEventPayload();
       p->type = "file-loaded";
       if (napi_call_threadsafe_function(g_tsfn, p, napi_tsfn_nonblocking) != napi_ok) {
         delete p;
       }
+    } else if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART || ev->event_id == MPV_EVENT_SEEK) {
+      g_upscaler.notifyVideoFrame();
     } else if (ev->event_id == MPV_EVENT_END_FILE) {
       auto* ef = static_cast<mpv_event_end_file*>(ev->data);
       auto* p = new NativeEventPayload();
@@ -410,6 +419,7 @@ static napi_value Init(napi_env env, napi_callback_info info) {
     "video-out-params/gamma", "video-out-params/sig-peak",
     "osd-dimensions/w", "osd-dimensions/h",
     "osd-dimensions/ml", "osd-dimensions/mr", "osd-dimensions/mt", "osd-dimensions/mb",
+    "estimated-frame-number",
     "estimated-vf-fps",
     "frame-drop-count", "audio-params/channel-count", "aid", "sid"
   };
@@ -505,6 +515,7 @@ static napi_value Command(napi_env env, napi_callback_info info) {
     std::lock_guard<std::mutex> lock(g_ctxMutex);
     if (g_ctx) {
       g_mpv.command(g_ctx, cstrs.data());
+      g_upscaler.notifyVideoFrame();
     }
   }
   napi_value undef;
@@ -524,6 +535,7 @@ static napi_value SetProperty(napi_env env, napi_callback_info info) {
     std::lock_guard<std::mutex> lock(g_ctxMutex);
     if (g_ctx) {
       g_mpv.set_property_string(g_ctx, name.c_str(), val.c_str());
+      g_upscaler.notifyVideoFrame();
     }
   }
   napi_value undef;

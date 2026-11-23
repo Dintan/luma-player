@@ -38,6 +38,105 @@ using fn_cudaGraphicsD3D11RegisterResource = cudaError_t (*)(cudaGraphicsResourc
 using fn_cudaGraphicsUnregisterResource = cudaError_t (*)(cudaGraphicsResource_t);
 using fn_cudaGraphicsMapResources = cudaError_t (*)(int, cudaGraphicsResource_t*, cudaStream_t);
 using fn_cudaGraphicsUnmapResources = cudaError_t (*)(int, cudaGraphicsResource_t*, cudaStream_t);
+using fn_cudaGraphicsResourceGetMappedPointer = cudaError_t (*)(void**, size_t*, cudaGraphicsResource_t);
+
+// Persistent lightweight worker thread pool for multi-threaded CPU fallback pack/unpack
+// (Zero CreateThread/join overhead per frame!)
+class RowThreadPool {
+ public:
+  RowThreadPool() {
+    const UINT hw = std::max(1u, std::thread::hardware_concurrency());
+    numWorkers_ = std::min<UINT>(6u, hw > 1 ? hw - 1 : 0);
+    for (UINT i = 0; i < numWorkers_; ++i) {
+      workers_.emplace_back([this, i]() { workerLoop(i); });
+    }
+  }
+  ~RowThreadPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cvStart_.notify_all();
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+  }
+  template <typename Fn>
+  void run(UINT totalRows, Fn&& fn) {
+    if (totalRows < 256 || numWorkers_ == 0) {
+      fn(0u, totalRows);
+      return;
+    }
+    const UINT totalThreads = std::min<UINT>(numWorkers_ + 1, std::max<UINT>(1u, totalRows / 64u));
+    if (totalThreads <= 1) {
+      fn(0u, totalRows);
+      return;
+    }
+    const UINT chunk = (totalRows + totalThreads - 1) / totalThreads;
+    auto wrapper = [&](UINT idx) {
+      UINT y0 = idx * chunk;
+      if (y0 < totalRows) fn(y0, std::min(totalRows, y0 + chunk));
+    };
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      activeWorkers_ = totalThreads - 1;
+      remaining_ = activeWorkers_;
+      taskFn_ = &wrapper;
+      taskInvoker_ = [](void* p, UINT idx) { (*static_cast<decltype(wrapper)*>(p))(idx); };
+      ++gen_;
+    }
+    cvStart_.notify_all();
+    wrapper(0u);
+    std::unique_lock<std::mutex> lk(mu_);
+    cvDone_.wait(lk, [this]() { return remaining_ == 0; });
+    taskFn_ = nullptr;
+    taskInvoker_ = nullptr;
+  }
+
+ private:
+  void workerLoop(UINT workerIdx) {
+    uint64_t seenGen = 0;
+    for (;;) {
+      void* fnPtr = nullptr;
+      void (*invoker)(void*, UINT) = nullptr;
+      bool shouldRun = false;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cvStart_.wait(lk, [this, seenGen]() { return stop_ || gen_ != seenGen; });
+        if (stop_) return;
+        seenGen = gen_;
+        if (workerIdx < activeWorkers_) {
+          fnPtr = taskFn_;
+          invoker = taskInvoker_;
+          shouldRun = true;
+        }
+      }
+      if (shouldRun && fnPtr && invoker) {
+        invoker(fnPtr, workerIdx + 1);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (--remaining_ == 0) cvDone_.notify_one();
+      }
+    }
+  }
+
+  UINT numWorkers_ = 0;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cvStart_;
+  std::condition_variable cvDone_;
+  bool stop_ = false;
+  uint64_t gen_ = 0;
+  UINT activeWorkers_ = 0;
+  UINT remaining_ = 0;
+  void* taskFn_ = nullptr;
+  void (*taskInvoker_)(void*, UINT) = nullptr;
+};
+
+template <typename Fn>
+static void parallelForRows(UINT totalRows, Fn&& fn) {
+  static RowThreadPool g_pool;
+  g_pool.run(totalRows, std::forward<Fn>(fn));
+}
 
 using fn_OrtGetApiBase = const OrtApiBase* (ORT_API_CALL*)();
 
@@ -367,15 +466,120 @@ struct BlendCB {
   float pad[2];
 };
 
+// HLSL Compute Shaders for true GPU Zero-Copy RGBA8 <-> planar NCHW FP16/FP32 tensors
+static const char* kPackNchwCsHlsl = R"(
+Texture2D<float4> srcTex : register(t0);
+RWByteAddressBuffer dstBuf : register(u0);
+cbuffer PackCB : register(b0) {
+  uint width;
+  uint height;
+  uint isFp16;
+  uint pad0;
+};
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  if (isFp16 != 0) {
+    uint x0 = dtid.x * 2;
+    uint y = dtid.y;
+    if (x0 >= width || y >= height) return;
+    uint plane = width * height;
+    uint idx0 = y * width + x0;
+    float4 c0 = saturate(srcTex.Load(int3(x0, y, 0)));
+    float4 c1 = (x0 + 1 < width) ? saturate(srcTex.Load(int3(x0 + 1, y, 0))) : c0;
+    uint rPair = (f32tof16(c0.r) & 0xFFFFu) | (f32tof16(c1.r) << 16);
+    uint gPair = (f32tof16(c0.g) & 0xFFFFu) | (f32tof16(c1.g) << 16);
+    uint bPair = (f32tof16(c0.b) & 0xFFFFu) | (f32tof16(c1.b) << 16);
+    dstBuf.Store(idx0 * 2, rPair);
+    dstBuf.Store((plane + idx0) * 2, gPair);
+    dstBuf.Store((plane * 2 + idx0) * 2, bPair);
+  } else {
+    uint x = dtid.x;
+    uint y = dtid.y;
+    if (x >= width || y >= height) return;
+    uint plane = width * height;
+    uint idx = y * width + x;
+    float4 c = saturate(srcTex.Load(int3(x, y, 0)));
+    dstBuf.Store(idx * 4, asuint(c.r));
+    dstBuf.Store((plane + idx) * 4, asuint(c.g));
+    dstBuf.Store((plane * 2 + idx) * 4, asuint(c.b));
+  }
+}
+)";
+
+static const char* kUnpackNchwCsHlsl = R"(
+ByteAddressBuffer srcBuf : register(t0);
+ByteAddressBuffer refBuf : register(t1);
+RWTexture2D<unorm float4> dstTex : register(u0);
+cbuffer UnpackCB : register(b0) {
+  uint width;
+  uint height;
+  uint isFp16;
+  uint refIsFp16;
+  float refBlend;
+  float3 pad0;
+};
+float loadElem(ByteAddressBuffer buf, uint elemIdx, uint fp16Flag) {
+  if (fp16Flag != 0) {
+    uint byteOff = elemIdx * 2;
+    uint word = buf.Load(byteOff & ~3u);
+    uint h = ((byteOff & 2u) != 0) ? (word >> 16) : (word & 0xFFFFu);
+    return f16tof32(h);
+  }
+  return asfloat(buf.Load(elemIdx * 4));
+}
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+  uint x = dtid.x;
+  uint y = dtid.y;
+  if (x >= width || y >= height) return;
+  uint plane = width * height;
+  uint idx = y * width + x;
+  float3 col = float3(
+    loadElem(srcBuf, idx, isFp16),
+    loadElem(srcBuf, plane + idx, isFp16),
+    loadElem(srcBuf, plane * 2 + idx, isFp16)
+  );
+  if (refBlend > 0.005) {
+    float3 refCol = float3(
+      loadElem(refBuf, idx, refIsFp16),
+      loadElem(refBuf, plane + idx, refIsFp16),
+      loadElem(refBuf, plane * 2 + idx, refIsFp16)
+    );
+    col = lerp(col, refCol, refBlend);
+  }
+  dstTex[uint2(x, y)] = float4(saturate(col), 1.0);
+}
+)";
+
+struct PackCB {
+  uint32_t width;
+  uint32_t height;
+  uint32_t isFp16;
+  uint32_t pad0;
+};
+
+struct UnpackCB {
+  uint32_t width;
+  uint32_t height;
+  uint32_t isFp16;
+  uint32_t refIsFp16;
+  float refBlend;
+  float pad[3];
+};
+
 // D3D11 cached resources tied to libmpv's active ID3D11Device
 struct D3D11LiveResources {
   ID3D11Device* deviceRaw = nullptr; // non-owning identity check
   ComPtr<ID3D11VertexShader> vs;
   ComPtr<ID3D11PixelShader> psCopy;
   ComPtr<ID3D11PixelShader> psBlend;
+  ComPtr<ID3D11ComputeShader> csPack;
+  ComPtr<ID3D11ComputeShader> csUnpack;
   ComPtr<ID3D11SamplerState> sampler;
   ComPtr<ID3D11Buffer> cropCb;
   ComPtr<ID3D11Buffer> blendCb;
+  ComPtr<ID3D11Buffer> packCb;
+  ComPtr<ID3D11Buffer> unpackCb;
   ComPtr<ID3D11RasterizerState> rsState;
   ComPtr<ID3D11BlendState> blendState;
 
@@ -386,21 +590,57 @@ struct D3D11LiveResources {
 
   ComPtr<ID3D11Texture2D> downscaleTex;
   ComPtr<ID3D11RenderTargetView> downscaleRtv;
+  ComPtr<ID3D11ShaderResourceView> downscaleSrv;
   ComPtr<ID3D11Texture2D> stagingReadTex;
   UINT inW = 0, inH = 0;
 
   ComPtr<ID3D11Texture2D> aiOutTex;
   ComPtr<ID3D11ShaderResourceView> aiOutSrv;
+  ComPtr<ID3D11UnorderedAccessView> aiOutUav;
   UINT outW = 0, outH = 0;
 
-  void reset() {
+  // GPU zero-copy raw tensor buffers registered with CUDA–D3D11 interop
+  ComPtr<ID3D11Buffer> inTensorBuf;
+  ComPtr<ID3D11UnorderedAccessView> inTensorUav;
+  cudaGraphicsResource_t cuInRes = nullptr;
+  size_t inTensorBytes = 0;
+
+  ComPtr<ID3D11Buffer> outTensorBuf;
+  ComPtr<ID3D11ShaderResourceView> outTensorSrv;
+  cudaGraphicsResource_t cuOutRes = nullptr;
+  size_t outTensorBytes = 0;
+
+  ComPtr<ID3D11Buffer> refTensorBuf;
+  ComPtr<ID3D11ShaderResourceView> refTensorSrv;
+  cudaGraphicsResource_t cuRefRes = nullptr;
+  size_t refTensorBytes = 0;
+
+  void releaseCudaResources(fn_cudaGraphicsUnregisterResource pUnreg) {
+    if (pUnreg) {
+      if (cuInRes) { pUnreg(cuInRes); cuInRes = nullptr; }
+      if (cuOutRes) { pUnreg(cuOutRes); cuOutRes = nullptr; }
+      if (cuRefRes) { pUnreg(cuRefRes); cuRefRes = nullptr; }
+    } else {
+      cuInRes = cuOutRes = cuRefRes = nullptr;
+    }
+    inTensorBuf.Reset(); inTensorUav.Reset(); inTensorBytes = 0;
+    outTensorBuf.Reset(); outTensorSrv.Reset(); outTensorBytes = 0;
+    refTensorBuf.Reset(); refTensorSrv.Reset(); refTensorBytes = 0;
+  }
+
+  void reset(fn_cudaGraphicsUnregisterResource pUnreg = nullptr) {
+    releaseCudaResources(pUnreg);
     deviceRaw = nullptr;
     vs.Reset();
     psCopy.Reset();
     psBlend.Reset();
+    csPack.Reset();
+    csUnpack.Reset();
     sampler.Reset();
     cropCb.Reset();
     blendCb.Reset();
+    packCb.Reset();
+    unpackCb.Reset();
     rsState.Reset();
     blendState.Reset();
     backBufCopy.Reset();
@@ -409,19 +649,21 @@ struct D3D11LiveResources {
     copyFmt = DXGI_FORMAT_UNKNOWN;
     downscaleTex.Reset();
     downscaleRtv.Reset();
+    downscaleSrv.Reset();
     stagingReadTex.Reset();
     inW = inH = 0;
     aiOutTex.Reset();
     aiOutSrv.Reset();
+    aiOutUav.Reset();
     outW = outH = 0;
   }
 
-  bool ensureBase(ID3D11Device* dev) {
+  bool ensureBase(ID3D11Device* dev, fn_cudaGraphicsUnregisterResource pUnreg = nullptr) {
     if (deviceRaw == dev && vs && psCopy && psBlend && sampler && blendCb) return true;
-    reset();
+    reset(pUnreg);
     deviceRaw = dev;
 
-    ComPtr<ID3DBlob> vsBlob, psCopyBlob, psBlendBlob, errBlob;
+    ComPtr<ID3DBlob> vsBlob, psCopyBlob, psBlendBlob, csPackBlob, csUnpackBlob, errBlob;
     if (FAILED(D3DCompile(kFullscreenVsHlsl, std::strlen(kFullscreenVsHlsl), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, &errBlob))) return false;
     if (FAILED(D3DCompile(kCopyPsHlsl, std::strlen(kCopyPsHlsl), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psCopyBlob, &errBlob))) return false;
     if (FAILED(D3DCompile(kBlendPsHlsl, std::strlen(kBlendPsHlsl), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &psBlendBlob, &errBlob))) return false;
@@ -429,6 +671,14 @@ struct D3D11LiveResources {
     if (FAILED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs))) return false;
     if (FAILED(dev->CreatePixelShader(psCopyBlob->GetBufferPointer(), psCopyBlob->GetBufferSize(), nullptr, &psCopy))) return false;
     if (FAILED(dev->CreatePixelShader(psBlendBlob->GetBufferPointer(), psBlendBlob->GetBufferSize(), nullptr, &psBlend))) return false;
+
+    // Compile GPU zero-copy pack/unpack compute shaders (non-fatal if CS_5_0 fails)
+    if (SUCCEEDED(D3DCompile(kPackNchwCsHlsl, std::strlen(kPackNchwCsHlsl), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &csPackBlob, &errBlob))) {
+      dev->CreateComputeShader(csPackBlob->GetBufferPointer(), csPackBlob->GetBufferSize(), nullptr, &csPack);
+    }
+    if (SUCCEEDED(D3DCompile(kUnpackNchwCsHlsl, std::strlen(kUnpackNchwCsHlsl), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &csUnpackBlob, &errBlob))) {
+      dev->CreateComputeShader(csUnpackBlob->GetBufferPointer(), csUnpackBlob->GetBufferSize(), nullptr, &csUnpack);
+    }
 
     D3D11_SAMPLER_DESC sd = {};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -446,6 +696,18 @@ struct D3D11LiveResources {
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(dev->CreateBuffer(&bd, nullptr, &blendCb))) return false;
+
+    D3D11_BUFFER_DESC pbd = {};
+    pbd.ByteWidth = sizeof(PackCB);
+    pbd.Usage = D3D11_USAGE_DEFAULT;
+    pbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    dev->CreateBuffer(&pbd, nullptr, &packCb);
+
+    D3D11_BUFFER_DESC ubd = {};
+    ubd.ByteWidth = sizeof(UnpackCB);
+    ubd.Usage = D3D11_USAGE_DEFAULT;
+    ubd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    dev->CreateBuffer(&ubd, nullptr, &unpackCb);
 
     D3D11_RASTERIZER_DESC rd = {};
     rd.FillMode = D3D11_FILL_SOLID;
@@ -483,9 +745,10 @@ struct D3D11LiveResources {
   }
 
   bool ensureInputBuffers(ID3D11Device* dev, UINT w, UINT h) {
-    if (downscaleTex && stagingReadTex && inW == w && inH == h) return true;
+    if (downscaleTex && downscaleSrv && stagingReadTex && inW == w && inH == h) return true;
     downscaleTex.Reset();
     downscaleRtv.Reset();
+    downscaleSrv.Reset();
     stagingReadTex.Reset();
 
     D3D11_TEXTURE2D_DESC td = {};
@@ -496,9 +759,10 @@ struct D3D11LiveResources {
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc = {1, 0};
     td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     if (FAILED(dev->CreateTexture2D(&td, nullptr, &downscaleTex))) return false;
     if (FAILED(dev->CreateRenderTargetView(downscaleTex.Get(), nullptr, &downscaleRtv))) return false;
+    if (FAILED(dev->CreateShaderResourceView(downscaleTex.Get(), nullptr, &downscaleSrv))) return false;
 
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
@@ -511,9 +775,10 @@ struct D3D11LiveResources {
   }
 
   bool ensureOutputTex(ID3D11Device* dev, UINT w, UINT h) {
-    if (aiOutTex && aiOutSrv && outW == w && outH == h) return true;
+    if (aiOutTex && aiOutSrv && aiOutUav && outW == w && outH == h) return true;
     aiOutTex.Reset();
     aiOutSrv.Reset();
+    aiOutUav.Reset();
 
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = w;
@@ -523,11 +788,88 @@ struct D3D11LiveResources {
     td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     td.SampleDesc = {1, 0};
     td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     if (FAILED(dev->CreateTexture2D(&td, nullptr, &aiOutTex))) return false;
     if (FAILED(dev->CreateShaderResourceView(aiOutTex.Get(), nullptr, &aiOutSrv))) return false;
+    if (FAILED(dev->CreateUnorderedAccessView(aiOutTex.Get(), nullptr, &aiOutUav))) return false;
     outW = w;
     outH = h;
+    return true;
+  }
+
+  bool ensureCudaTensorBuffers(
+      ID3D11Device* dev,
+      size_t reqInBytes,
+      size_t reqOutBytes,
+      size_t reqRefBytes,
+      fn_cudaGraphicsD3D11RegisterResource pReg,
+      fn_cudaGraphicsUnregisterResource pUnreg) {
+    if (!pReg || !pUnreg) return false;
+    auto align4 = [](size_t n) -> size_t { return (n + 3u) & ~size_t(3u); };
+    reqInBytes = align4(reqInBytes);
+    reqOutBytes = align4(reqOutBytes);
+    reqRefBytes = align4(reqRefBytes);
+
+    if (!inTensorBuf || inTensorBytes != reqInBytes) {
+      if (cuInRes) { pUnreg(cuInRes); cuInRes = nullptr; }
+      inTensorBuf.Reset(); inTensorUav.Reset(); inTensorBytes = 0;
+      D3D11_BUFFER_DESC bd = {};
+      bd.ByteWidth = static_cast<UINT>(reqInBytes);
+      bd.Usage = D3D11_USAGE_DEFAULT;
+      bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+      bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+      if (FAILED(dev->CreateBuffer(&bd, nullptr, &inTensorBuf))) return false;
+      D3D11_UNORDERED_ACCESS_VIEW_DESC uavd = {};
+      uavd.Format = DXGI_FORMAT_R32_TYPELESS;
+      uavd.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+      uavd.Buffer.FirstElement = 0;
+      uavd.Buffer.NumElements = static_cast<UINT>(reqInBytes / 4);
+      uavd.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+      if (FAILED(dev->CreateUnorderedAccessView(inTensorBuf.Get(), &uavd, &inTensorUav))) return false;
+      if (pReg(&cuInRes, inTensorBuf.Get(), 0) != 0 || !cuInRes) return false;
+      inTensorBytes = reqInBytes;
+    }
+
+    if (!outTensorBuf || outTensorBytes != reqOutBytes) {
+      if (cuOutRes) { pUnreg(cuOutRes); cuOutRes = nullptr; }
+      outTensorBuf.Reset(); outTensorSrv.Reset(); outTensorBytes = 0;
+      D3D11_BUFFER_DESC bd = {};
+      bd.ByteWidth = static_cast<UINT>(reqOutBytes);
+      bd.Usage = D3D11_USAGE_DEFAULT;
+      bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+      if (FAILED(dev->CreateBuffer(&bd, nullptr, &outTensorBuf))) return false;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+      srvd.Format = DXGI_FORMAT_R32_TYPELESS;
+      srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+      srvd.BufferEx.FirstElement = 0;
+      srvd.BufferEx.NumElements = static_cast<UINT>(reqOutBytes / 4);
+      srvd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+      if (FAILED(dev->CreateShaderResourceView(outTensorBuf.Get(), &srvd, &outTensorSrv))) return false;
+      if (pReg(&cuOutRes, outTensorBuf.Get(), 0) != 0 || !cuOutRes) return false;
+      outTensorBytes = reqOutBytes;
+    }
+
+    if (reqRefBytes > 0 && (!refTensorBuf || refTensorBytes != reqRefBytes)) {
+      if (cuRefRes) { pUnreg(cuRefRes); cuRefRes = nullptr; }
+      refTensorBuf.Reset(); refTensorSrv.Reset(); refTensorBytes = 0;
+      D3D11_BUFFER_DESC bd = {};
+      bd.ByteWidth = static_cast<UINT>(reqRefBytes);
+      bd.Usage = D3D11_USAGE_DEFAULT;
+      bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+      if (FAILED(dev->CreateBuffer(&bd, nullptr, &refTensorBuf))) return false;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srvd = {};
+      srvd.Format = DXGI_FORMAT_R32_TYPELESS;
+      srvd.ViewDimension = D3D11_SRV_DIMENSION_BUFFEREX;
+      srvd.BufferEx.FirstElement = 0;
+      srvd.BufferEx.NumElements = static_cast<UINT>(reqRefBytes / 4);
+      srvd.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
+      if (FAILED(dev->CreateShaderResourceView(refTensorBuf.Get(), &srvd, &refTensorSrv))) return false;
+      if (pReg(&cuRefRes, refTensorBuf.Get(), 0) != 0 || !cuRefRes) return false;
+      refTensorBytes = reqRefBytes;
+    }
+
     return true;
   }
 };
@@ -566,6 +908,7 @@ struct UpscalerStage::Impl {
   const OrtApi* trtOrtApi = nullptr;
   OrtEnv* trtOrtEnv = nullptr;
   OrtMemoryInfo* trtCpuMemInfo = nullptr;
+  OrtMemoryInfo* cudaMemInfo = nullptr;
   DLL_DIRECTORY_COOKIE trtDllCookie = nullptr;
 
   // Active session (points to either trtOrtApi or ortApi)
@@ -605,7 +948,20 @@ struct UpscalerStage::Impl {
   fn_cudaGraphicsUnregisterResource pCudaGraphicsUnregisterResource = nullptr;
   fn_cudaGraphicsMapResources pCudaGraphicsMapResources = nullptr;
   fn_cudaGraphicsUnmapResources pCudaGraphicsUnmapResources = nullptr;
+  fn_cudaGraphicsResourceGetMappedPointer pCudaGraphicsResourceGetMappedPointer = nullptr;
   cudaStream_t cudaStream = nullptr;
+  bool cudaInteropFailed = false;
+
+  // Duplicate-frame GPU texture cache state (skips redundant inference on 60-240 Hz displays)
+  std::atomic<uint64_t> videoFrameSeq{1};
+  std::atomic<uint64_t> modelSessionGen{0};
+  uint64_t lastProcessedFrameSeq = 0;
+  uint64_t lastProcessedModelGen = 0;
+  UINT lastProcessedInW = 0;
+  UINT lastProcessedInH = 0;
+  float lastProcessedCreat = -1.0f;
+  UINT lastOutW = 0;
+  UINT lastOutH = 0;
 
   UpscalerRuntimeInfo runtime;
   UpscalerTelemetry telemetry;
@@ -757,6 +1113,8 @@ struct UpscalerStage::Impl {
     loadedModelPath.clear();
     ortInputName.clear();
     ortOutputName.clear();
+    modelSessionGen.fetch_add(1, std::memory_order_release);
+    lastProcessedFrameSeq = 0;
     liveInferMs.store(0.0);
     framesProcessed.store(0);
     liveInW.store(0);
@@ -845,7 +1203,7 @@ struct UpscalerStage::Impl {
     backBuf->GetDesc(&bbDesc);
     if (bbDesc.Width < 64 || bbDesc.Height < 64) return;
 
-    if (!liveRes.ensureBase(dev.Get())) return;
+    if (!liveRes.ensureBase(dev.Get(), pCudaGraphicsUnregisterResource)) return;
     if (!liveRes.ensureBackBufCopy(dev.Get(), bbDesc)) return;
 
     // Compute exact active video rect inside swapchain (crops out letterbox/pillarbox black bars
@@ -874,15 +1232,11 @@ struct UpscalerStage::Impl {
       inH = static_cast<UINT>(capH);
       inW = std::max<UINT>(64, static_cast<UINT>(std::round(static_cast<double>(inW) * ratio)));
     }
-    // Keep 2x TensorRT inputs strictly inside the cached [320..1920] x [180..1080] profile
+    // Never silently downscale True Native (capH == 0)! If >1080p on a 2x model (e.g. 4K -> 8K),
+    // the tiler below splits it cleanly into <=1920x1080 overlapped tiles inside TensorRT's profile.
     if (runApi == trtOrtApi && telemetry.scaleFactor < 4) {
-      if (inW > 1920 || inH > 1080) {
-        double s = std::min(1920.0 / static_cast<double>(inW), 1080.0 / static_cast<double>(inH));
-        inW = static_cast<UINT>(std::round(inW * s));
-        inH = static_cast<UINT>(std::round(inH * s));
-      }
-      inW = std::clamp<UINT>(inW, 320, 1920);
-      inH = std::clamp<UINT>(inH, 180, 1080);
+      inW = std::max<UINT>(inW, 320);
+      inH = std::max<UINT>(inH, 180);
     }
     inW = std::max<UINT>(64, (inW / 4) * 4);
     inH = std::max<UINT>(64, (inH / 4) * 4);
@@ -924,302 +1278,536 @@ struct UpscalerStage::Impl {
     // 1. GPU copy backbuffer -> SRV texture & crop/downscale active video rect to RGBA8 (inW x inH)
     ctx->CopyResource(liveRes.backBufCopy.Get(), backBuf.Get());
 
-    CropCB cropData = {uvX0, uvY0, uvScaleX, uvScaleY};
-    ctx->UpdateSubresource(liveRes.cropCb.Get(), 0, nullptr, &cropData, 0, 0);
+    const uint64_t curFrameSeq = videoFrameSeq.load(std::memory_order_acquire);
+    const uint64_t curModelGen = modelSessionGen.load(std::memory_order_acquire);
+    const float curCreat = creativity.load(std::memory_order_relaxed);
+    const bool refinerActive =
+        (curCreat > 0.005f && refinerSession && refinerApi && refinerMemInfo &&
+         !refinerInputName.empty() && !refinerOutputName.empty());
 
-    D3D11_VIEWPORT inVp = {0.0f, 0.0f, static_cast<float>(inW), static_cast<float>(inH), 0.0f, 1.0f};
-    ID3D11RenderTargetView* downRtv = liveRes.downscaleRtv.Get();
-    ID3D11ShaderResourceView* copySrv = liveRes.backBufCopySrv.Get();
-    ID3D11SamplerState* samp = liveRes.sampler.Get();
-    ID3D11Buffer* cropCbPtr = liveRes.cropCb.Get();
-
-    ctx->OMSetRenderTargets(1, &downRtv, nullptr);
-    ctx->RSSetViewports(1, &inVp);
-    ctx->RSSetState(liveRes.rsState.Get());
-    ctx->OMSetBlendState(liveRes.blendState.Get(), nullptr, 0xFFFFFFFFu);
-    ctx->IASetInputLayout(nullptr);
-    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx->VSSetShader(liveRes.vs.Get(), nullptr, 0);
-    ctx->PSSetShader(liveRes.psCopy.Get(), nullptr, 0);
-    ctx->PSSetConstantBuffers(0, 1, &cropCbPtr);
-    ctx->PSSetShaderResources(0, 1, &copySrv);
-    ctx->PSSetSamplers(0, 1, &samp);
-    ctx->Draw(3, 0);
-
-    // Unbind SRV/RTV before staging copy
-    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
-    ctx->PSSetShaderResources(0, 2, nullSrvs);
-    ctx->CopyResource(liveRes.stagingReadTex.Get(), liveRes.downscaleTex.Get());
-
-    // 2. Pack RGBA8 -> FP16 or FP32 NCHW [0, 1] tensor & execute ONNX model on GPU (tiled automatically for large native frames!)
-    D3D11_MAPPED_SUBRESOURCE mapped = {};
     bool ranAi = false;
+    bool aiOutAlreadyOnGpu = false;
     UINT outW = 0, outH = 0;
 
-    if (SUCCEEDED(ctx->Map(liveRes.stagingReadTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-      const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
-      const float inv255 = 1.0f / 255.0f;
-      const char* inNames[] = {ortInputName.c_str()};
-      const char* outNames[] = {ortOutputName.c_str()};
+    ID3D11ShaderResourceView* nullSrvs[2] = {nullptr, nullptr};
+    ID3D11UnorderedAccessView* nullUav = nullptr;
 
-      // Tile only heavy 4x models on >540p inputs; 2x compact models run in a single fast GPU dispatch!
-      // Split evenly so remainder tiles are NEVER < 64 px (which violates TensorRT's 64x64 minShapes!).
-      const UINT tileMax = 480;
-      const bool useTiling = (telemetry.scaleFactor >= 4) && (inW > 960 || inH > 540);
-      UINT stepW = inW;
-      UINT stepH = inH;
-      if (useTiling) {
-        const UINT tilesX = std::max<UINT>(1, (inW + tileMax - 1) / tileMax);
-        const UINT tilesY = std::max<UINT>(1, (inH + tileMax - 1) / tileMax);
-        stepW = std::min<UINT>(tileMax, ((inW + tilesX - 1) / tilesX + 3) & ~3u);
-        stepH = std::min<UINT>(tileMax, ((inH + tilesY - 1) / tilesY + 3) & ~3u);
-      }
+    if (!ranAi) {
+      CropCB cropData = {uvX0, uvY0, uvScaleX, uvScaleY};
+      ctx->UpdateSubresource(liveRes.cropCb.Get(), 0, nullptr, &cropData, 0, 0);
 
-      int detectedScale = std::max(1, telemetry.scaleFactor);
-      bool outAllocated = false;
+      D3D11_VIEWPORT inVp = {0.0f, 0.0f, static_cast<float>(inW), static_cast<float>(inH), 0.0f, 1.0f};
+      ID3D11RenderTargetView* downRtv = liveRes.downscaleRtv.Get();
+      ID3D11ShaderResourceView* copySrv = liveRes.backBufCopySrv.Get();
+      ID3D11SamplerState* samp = liveRes.sampler.Get();
+      ID3D11Buffer* cropCbPtr = liveRes.cropCb.Get();
 
-      for (UINT ty = 0; ty < inH; ty += stepH) {
-        const UINT th = std::min(stepH, inH - ty);
-        for (UINT tx = 0; tx < inW; tx += stepW) {
-          const UINT tw = std::min(stepW, inW - tx);
-          const size_t plane = static_cast<size_t>(tw) * th;
-          const int64_t inShape[4] = {1, 3, static_cast<int64_t>(th), static_cast<int64_t>(tw)};
-          OrtValue* inputTensor = nullptr;
+      ctx->OMSetRenderTargets(1, &downRtv, nullptr);
+      ctx->RSSetViewports(1, &inVp);
+      ctx->RSSetState(liveRes.rsState.Get());
+      ctx->OMSetBlendState(liveRes.blendState.Get(), nullptr, 0xFFFFFFFFu);
+      ctx->IASetInputLayout(nullptr);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ctx->VSSetShader(liveRes.vs.Get(), nullptr, 0);
+      ctx->PSSetShader(liveRes.psCopy.Get(), nullptr, 0);
+      ctx->PSSetConstantBuffers(0, 1, &cropCbPtr);
+      ctx->PSSetShaderResources(0, 1, &copySrv);
+      ctx->PSSetSamplers(0, 1, &samp);
+      ctx->Draw(3, 0);
 
-          if (ortInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-            ensureHalfLuts();
-            fp16InBuf.resize(plane * 3);
-            uint16_t* dstR = fp16InBuf.data();
-            uint16_t* dstG = dstR + plane;
-            uint16_t* dstB = dstG + plane;
-            for (UINT y = 0; y < th; ++y) {
-              const uint8_t* row = srcBase + (ty + y) * mapped.RowPitch + tx * 4;
-              size_t rowOff = static_cast<size_t>(y) * tw;
-              for (UINT x = 0; x < tw; ++x) {
-                dstR[rowOff + x] = g_byteToHalf[row[x * 4 + 0]];
-                dstG[rowOff + x] = g_byteToHalf[row[x * 4 + 1]];
-                dstB[rowOff + x] = g_byteToHalf[row[x * 4 + 2]];
-              }
-            }
-            OrtStatus* st = runApi->CreateTensorWithDataAsOrtValue(
-                runMem, fp16InBuf.data(), fp16InBuf.size() * sizeof(uint16_t),
-                inShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inputTensor);
-            if (st) runApi->ReleaseStatus(st);
-          } else {
-            fp32InBuf.resize(plane * 3);
-            float* dstR = fp32InBuf.data();
-            float* dstG = dstR + plane;
-            float* dstB = dstG + plane;
-            for (UINT y = 0; y < th; ++y) {
-              const uint8_t* row = srcBase + (ty + y) * mapped.RowPitch + tx * 4;
-              size_t rowOff = static_cast<size_t>(y) * tw;
-              for (UINT x = 0; x < tw; ++x) {
-                dstR[rowOff + x] = row[x * 4 + 0] * inv255;
-                dstG[rowOff + x] = row[x * 4 + 1] * inv255;
-                dstB[rowOff + x] = row[x * 4 + 2] * inv255;
-              }
-            }
-            OrtStatus* st = runApi->CreateTensorWithDataAsOrtValue(
-                runMem, fp32InBuf.data(), fp32InBuf.size() * sizeof(float),
-                inShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputTensor);
-            if (st) runApi->ReleaseStatus(st);
-          }
+      // Unbind SRV/RTV before compute shader or staging copy
+      ID3D11RenderTargetView* nullRtv = nullptr;
+      ctx->OMSetRenderTargets(1, &nullRtv, nullptr);
+      ctx->PSSetShaderResources(0, 2, nullSrvs);
 
-          if (!inputTensor) continue;
-          OrtValue* outTensor = nullptr;
-          OrtStatus* st = runApi->Run(ortSession, nullptr, inNames, &inputTensor, 1, outNames, 1, &outTensor);
-          if (!st && outTensor) {
-            OrtTensorTypeAndShapeInfo* outInfo = nullptr;
-            if (!runApi->GetTensorTypeAndShape(outTensor, &outInfo) && outInfo) {
-              ONNXTensorElementDataType outType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-              runApi->GetTensorElementType(outInfo, &outType);
-              int64_t dims[4] = {};
-              size_t dimCnt = 0;
-              runApi->GetDimensionsCount(outInfo, &dimCnt);
-              if (dimCnt == 4) {
-                runApi->GetDimensions(outInfo, dims, 4);
-                if (dims[1] == 3 && dims[2] > 0 && dims[3] > 0) {
-                  const UINT oTh = static_cast<UINT>(dims[2]);
-                  const UINT oTw = static_cast<UINT>(dims[3]);
-                  if (!outAllocated) {
-                    detectedScale = std::max(1, static_cast<int>(oTw / tw));
-                    outW = inW * static_cast<UINT>(detectedScale);
-                    outH = inH * static_cast<UINT>(detectedScale);
-                    outRgbaBuf.assign(static_cast<size_t>(outW) * outH * 4, 255);
-                    outAllocated = true;
-                  }
-                  const size_t tilePlane = static_cast<size_t>(oTw) * oTh;
-                  void* outData = nullptr;
-                  runApi->GetTensorMutableData(outTensor, &outData);
-                  const UINT dstX0 = tx * static_cast<UINT>(detectedScale);
-                  const UINT dstY0 = ty * static_cast<UINT>(detectedScale);
+      // Tile 4x models on >540p inputs (480px tiles) AND 2x models on >1080p inputs (e.g. True Native 4K -> 8K, 960x540 tiles)
+      // so every overlapped tile stays strictly inside TensorRT's cached maxShapes profile!
+      const bool is4xModel = (telemetry.scaleFactor >= 4);
+      const UINT tileMaxW = is4xModel ? 480u : 1280u;
+      const UINT tileMaxH = is4xModel ? 480u : 720u;
+      const bool useTiling = (is4xModel && (inW > 960 || inH > 540)) || (!is4xModel && (inW > 1920 || inH > 1080));
+      const int expectedScale = std::max(1, telemetry.scaleFactor);
 
-                  if (outData && outType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-                    const uint16_t* r = static_cast<const uint16_t*>(outData);
-                    const uint16_t* g = r + tilePlane;
-                    const uint16_t* b = g + tilePlane;
-                    for (UINT y = 0; y < oTh && (dstY0 + y) < outH; ++y) {
-                      uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(dstY0 + y) * outW + dstX0) * 4;
-                      size_t srcRow = static_cast<size_t>(y) * oTw;
-                      for (UINT x = 0; x < oTw && (dstX0 + x) < outW; ++x) {
-                        dstRow[x * 4 + 0] = g_halfToByte[r[srcRow + x]];
-                        dstRow[x * 4 + 1] = g_halfToByte[g[srcRow + x]];
-                        dstRow[x * 4 + 2] = g_halfToByte[b[srcRow + x]];
-                        dstRow[x * 4 + 3] = 255;
-                      }
+      // Fast Path B: True GPU Zero-Copy (CUDA-D3D11 Interop + HLSL Compute Shaders + OrtIoBinding)
+      // Eliminates D3D11_MAP_READ stalls, PCIe round-trips, and CPU pack/unpack loops!
+      const bool canZeroCopy =
+          (!useTiling &&
+           !cudaInteropFailed &&
+           runApi == trtOrtApi &&
+           cudaMemInfo != nullptr &&
+           pCudaGraphicsD3D11RegisterResource != nullptr &&
+           pCudaGraphicsUnregisterResource != nullptr &&
+           pCudaGraphicsMapResources != nullptr &&
+           pCudaGraphicsUnmapResources != nullptr &&
+           pCudaGraphicsResourceGetMappedPointer != nullptr &&
+           liveRes.csPack && liveRes.csUnpack && liveRes.packCb && liveRes.unpackCb && liveRes.downscaleSrv);
+
+      if (canZeroCopy) {
+        const UINT zOutW = inW * static_cast<UINT>(expectedScale);
+        const UINT zOutH = inH * static_cast<UINT>(expectedScale);
+        const bool inFp16 = (ortInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+        const bool refFp16 = (refinerInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+        const size_t elemIn = inFp16 ? 2u : 4u;
+        const size_t elemOut = elemIn;
+        const size_t reqInBytes = static_cast<size_t>(inW) * inH * 3u * elemIn;
+        const size_t reqOutBytes = static_cast<size_t>(zOutW) * zOutH * 3u * elemOut;
+        const bool chainRefinerOnGpu =
+            (refinerActive && refinerApi == trtOrtApi && zOutW <= 1920 && zOutH <= 1080 && (inFp16 == refFp16));
+        const size_t reqRefBytes = chainRefinerOnGpu ? reqOutBytes : 0u;
+
+        if (liveRes.ensureOutputTex(dev.Get(), zOutW, zOutH) &&
+            liveRes.ensureCudaTensorBuffers(
+                dev.Get(), reqInBytes, reqOutBytes, reqRefBytes,
+                pCudaGraphicsD3D11RegisterResource, pCudaGraphicsUnregisterResource)) {
+          // B1. GPU Compute Shader: downscaleTex (RGBA8) -> inTensorBuf (NCHW FP16/FP32)
+          PackCB pcb = {inW, inH, inFp16 ? 1u : 0u, 0u};
+          ctx->UpdateSubresource(liveRes.packCb.Get(), 0, nullptr, &pcb, 0, 0);
+          ID3D11ShaderResourceView* packSrv = liveRes.downscaleSrv.Get();
+          ID3D11UnorderedAccessView* packUav = liveRes.inTensorUav.Get();
+          ID3D11Buffer* packCbPtr = liveRes.packCb.Get();
+          ctx->CSSetShader(liveRes.csPack.Get(), nullptr, 0);
+          ctx->CSSetConstantBuffers(0, 1, &packCbPtr);
+          ctx->CSSetShaderResources(0, 1, &packSrv);
+          ctx->CSSetUnorderedAccessViews(0, 1, &packUav, nullptr);
+          const UINT gx = inFp16 ? ((inW / 2 + 15) / 16) : ((inW + 15) / 16);
+          const UINT gy = (inH + 15) / 16;
+          ctx->Dispatch(gx, gy, 1);
+          ctx->CSSetShaderResources(0, 1, nullSrvs);
+          ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+          ctx->Flush();
+
+          // B2. Map D3D11 GPU buffers into CUDA default stream (0) so ORT's TensorRT stream syncs cleanly!
+          cudaGraphicsResource_t mapList[3] = {liveRes.cuInRes, liveRes.cuOutRes, liveRes.cuRefRes};
+          const int mapCount = chainRefinerOnGpu ? 3 : 2;
+          if (pCudaGraphicsMapResources(mapCount, mapList, nullptr) == 0) {
+            void* dIn = nullptr; size_t szIn = 0;
+            void* dOut = nullptr; size_t szOut = 0;
+            void* dRef = nullptr; size_t szRef = 0;
+            bool ptrsOk =
+                (pCudaGraphicsResourceGetMappedPointer(&dIn, &szIn, liveRes.cuInRes) == 0 && dIn) &&
+                (pCudaGraphicsResourceGetMappedPointer(&dOut, &szOut, liveRes.cuOutRes) == 0 && dOut) &&
+                (!chainRefinerOnGpu || (pCudaGraphicsResourceGetMappedPointer(&dRef, &szRef, liveRes.cuRefRes) == 0 && dRef));
+
+            bool refRanOnGpu = false;
+            if (ptrsOk) {
+              const int64_t inShape[4] = {1, 3, static_cast<int64_t>(inH), static_cast<int64_t>(inW)};
+              const int64_t outShape[4] = {1, 3, static_cast<int64_t>(zOutH), static_cast<int64_t>(zOutW)};
+              OrtValue* inVal = nullptr;
+              OrtValue* outVal = nullptr;
+              OrtIoBinding* ioBind = nullptr;
+              OrtStatus* s1 = runApi->CreateTensorWithDataAsOrtValue(cudaMemInfo, dIn, reqInBytes, inShape, 4, ortInputType, &inVal);
+              OrtStatus* s2 = runApi->CreateTensorWithDataAsOrtValue(cudaMemInfo, dOut, reqOutBytes, outShape, 4, ortInputType, &outVal);
+              OrtStatus* s3 = runApi->CreateIoBinding(ortSession, &ioBind);
+              if (s1) runApi->ReleaseStatus(s1);
+              if (s2) runApi->ReleaseStatus(s2);
+              if (s3) runApi->ReleaseStatus(s3);
+
+              if (inVal && outVal && ioBind) {
+                OrtStatus* b1 = runApi->BindInput(ioBind, ortInputName.c_str(), inVal);
+                OrtStatus* b2 = runApi->BindOutput(ioBind, ortOutputName.c_str(), outVal);
+                if (b1) runApi->ReleaseStatus(b1);
+                if (b2) runApi->ReleaseStatus(b2);
+                OrtStatus* rs = runApi->RunWithBinding(ortSession, nullptr, ioBind);
+                if (!rs) {
+                  ranAi = true;
+                  outW = zOutW;
+                  outH = zOutH;
+
+                  // Stage 2 Modular 1x Creative Refiner chained 100% in VRAM!
+                  if (chainRefinerOnGpu && dRef) {
+                    OrtValue* refOutVal = nullptr;
+                    OrtIoBinding* refBind = nullptr;
+                    OrtStatus* rs1 = refinerApi->CreateTensorWithDataAsOrtValue(cudaMemInfo, dRef, reqRefBytes, outShape, 4, refinerInputType, &refOutVal);
+                    OrtStatus* rs2 = refinerApi->CreateIoBinding(refinerSession, &refBind);
+                    if (rs1) refinerApi->ReleaseStatus(rs1);
+                    if (rs2) refinerApi->ReleaseStatus(rs2);
+                    if (refOutVal && refBind) {
+                      OrtStatus* rb1 = refinerApi->BindInput(refBind, refinerInputName.c_str(), outVal);
+                      OrtStatus* rb2 = refinerApi->BindOutput(refBind, refinerOutputName.c_str(), refOutVal);
+                      if (rb1) refinerApi->ReleaseStatus(rb1);
+                      if (rb2) refinerApi->ReleaseStatus(rb2);
+                      OrtStatus* rrun = refinerApi->RunWithBinding(refinerSession, nullptr, refBind);
+                      if (!rrun) refRanOnGpu = true;
+                      else refinerApi->ReleaseStatus(rrun);
                     }
-                    ranAi = true;
-                  } else if (outData && outType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                    const float* r = static_cast<const float*>(outData);
-                    const float* g = r + tilePlane;
-                    const float* b = g + tilePlane;
-                    for (UINT y = 0; y < oTh && (dstY0 + y) < outH; ++y) {
-                      uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(dstY0 + y) * outW + dstX0) * 4;
-                      size_t srcRow = static_cast<size_t>(y) * oTw;
-                      for (UINT x = 0; x < oTw && (dstX0 + x) < outW; ++x) {
-                        dstRow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(r[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                        dstRow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(g[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                        dstRow[x * 4 + 2] = static_cast<uint8_t>(std::clamp(b[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                        dstRow[x * 4 + 3] = 255;
-                      }
-                    }
-                    ranAi = true;
+                    if (refBind) refinerApi->ReleaseIoBinding(refBind);
+                    if (refOutVal) refinerApi->ReleaseValue(refOutVal);
                   }
+                } else {
+                  runApi->ReleaseStatus(rs);
                 }
               }
-              runApi->ReleaseTensorTypeAndShapeInfo(outInfo);
+              if (ioBind) runApi->ReleaseIoBinding(ioBind);
+              if (outVal) runApi->ReleaseValue(outVal);
+              if (inVal) runApi->ReleaseValue(inVal);
             }
-            runApi->ReleaseValue(outTensor);
-          } else if (st) {
-            runApi->ReleaseStatus(st);
+
+            pCudaGraphicsUnmapResources(mapCount, mapList, nullptr);
+
+            // B3. GPU Compute Shader: outTensorBuf (+ optional refTensorBuf) -> aiOutTex (RGBA8)
+            if (ranAi) {
+              UnpackCB ucb = {
+                  outW, outH,
+                  inFp16 ? 1u : 0u,
+                  refFp16 ? 1u : 0u,
+                  refRanOnGpu ? curCreat : 0.0f,
+                  {0.0f, 0.0f, 0.0f}};
+              ctx->UpdateSubresource(liveRes.unpackCb.Get(), 0, nullptr, &ucb, 0, 0);
+              ID3D11ShaderResourceView* unpackSrvs[2] = {
+                  liveRes.outTensorSrv.Get(),
+                  refRanOnGpu ? liveRes.refTensorSrv.Get() : liveRes.outTensorSrv.Get()};
+              ID3D11UnorderedAccessView* outUav = liveRes.aiOutUav.Get();
+              ID3D11Buffer* unpackCbPtr = liveRes.unpackCb.Get();
+              ctx->CSSetShader(liveRes.csUnpack.Get(), nullptr, 0);
+              ctx->CSSetConstantBuffers(0, 1, &unpackCbPtr);
+              ctx->CSSetShaderResources(0, 2, unpackSrvs);
+              ctx->CSSetUnorderedAccessViews(0, 1, &outUav, nullptr);
+              ctx->Dispatch((outW + 15) / 16, (outH + 15) / 16, 1);
+              ctx->CSSetShaderResources(0, 2, nullSrvs);
+              ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+              ctx->CSSetShader(nullptr, nullptr, 0);
+              aiOutAlreadyOnGpu = true;
+            }
+          } else {
+            cudaInteropFailed = true;
           }
-          runApi->ReleaseValue(inputTensor);
+        } else {
+          cudaInteropFailed = true;
         }
       }
-      ctx->Unmap(liveRes.stagingReadTex.Get(), 0);
-    }
 
-    // 3b. Stage 2 Modular 1x Creative Refiner sidecar (runs on top of ANY base model when creativity > 0!)
-    float curCreat = creativity.load(std::memory_order_relaxed);
-    if (ranAi && outW > 0 && outH > 0 && curCreat > 0.005f && refinerSession && refinerApi && refinerMemInfo &&
-        !refinerInputName.empty() && !refinerOutputName.empty()) {
-      ensureHalfLuts();
-      const char* rInNames[] = {refinerInputName.c_str()};
-      const char* rOutNames[] = {refinerOutputName.c_str()};
-      // Tile evenly into <= 960x540 chunks for >1080p outputs so remainder tiles are never < 64 px
-      const bool refTile = (outW > 1920 || outH > 1080);
-      UINT rStepW = outW;
-      UINT rStepH = outH;
-      if (refTile) {
-        const UINT rTilesX = std::max<UINT>(1, (outW + 960 - 1) / 960);
-        const UINT rTilesY = std::max<UINT>(1, (outH + 540 - 1) / 540);
-        rStepW = std::min<UINT>(960, ((outW + rTilesX - 1) / rTilesX + 3) & ~3u);
-        rStepH = std::min<UINT>(540, ((outH + rTilesY - 1) / rTilesY + 3) & ~3u);
-      }
-      const float inv255 = 1.0f / 255.0f;
-      const float keepW = 1.0f - curCreat;
+      // Fallback / 4x Tiled Path (DirectML or >540p 4x models):
+      // Multi-threaded RGBA8 <-> NCHW pack/unpack + 16-px overlap-feathered 4x tiling (zero tile seams!)
+      if (!ranAi) {
+        ctx->CopyResource(liveRes.stagingReadTex.Get(), liveRes.downscaleTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(ctx->Map(liveRes.stagingReadTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+          const uint8_t* srcBase = static_cast<const uint8_t*>(mapped.pData);
+          const float inv255 = 1.0f / 255.0f;
+          const char* inNames[] = {ortInputName.c_str()};
+          const char* outNames[] = {ortOutputName.c_str()};
 
-      for (UINT ry = 0; ry < outH; ry += rStepH) {
-        const UINT rh = std::min(rStepH, outH - ry);
-        for (UINT rx = 0; rx < outW; rx += rStepW) {
-          const UINT rw = std::min(rStepW, outW - rx);
-          if (rw < 64 || rh < 64) continue;
-          const size_t rPlane = static_cast<size_t>(rw) * rh;
-          const int64_t rShape[4] = {1, 3, static_cast<int64_t>(rh), static_cast<int64_t>(rw)};
-          OrtValue* rIn = nullptr;
-
-          if (refinerInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-            refFp16InBuf.resize(rPlane * 3);
-            uint16_t* dR = refFp16InBuf.data();
-            uint16_t* dG = dR + rPlane;
-            uint16_t* dB = dG + rPlane;
-            for (UINT y = 0; y < rh; ++y) {
-              const uint8_t* srcRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
-              size_t off = static_cast<size_t>(y) * rw;
-              for (UINT x = 0; x < rw; ++x) {
-                dR[off + x] = g_byteToHalf[srcRow[x * 4 + 0]];
-                dG[off + x] = g_byteToHalf[srcRow[x * 4 + 1]];
-                dB[off + x] = g_byteToHalf[srcRow[x * 4 + 2]];
-              }
-            }
-            OrtStatus* st = refinerApi->CreateTensorWithDataAsOrtValue(
-                refinerMemInfo, refFp16InBuf.data(), refFp16InBuf.size() * sizeof(uint16_t),
-                rShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &rIn);
-            if (st) refinerApi->ReleaseStatus(st);
-          } else {
-            refFp32InBuf.resize(rPlane * 3);
-            float* dR = refFp32InBuf.data();
-            float* dG = dR + rPlane;
-            float* dB = dG + rPlane;
-            for (UINT y = 0; y < rh; ++y) {
-              const uint8_t* srcRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
-              size_t off = static_cast<size_t>(y) * rw;
-              for (UINT x = 0; x < rw; ++x) {
-                dR[off + x] = srcRow[x * 4 + 0] * inv255;
-                dG[off + x] = srcRow[x * 4 + 1] * inv255;
-                dB[off + x] = srcRow[x * 4 + 2] * inv255;
-              }
-            }
-            OrtStatus* st = refinerApi->CreateTensorWithDataAsOrtValue(
-                refinerMemInfo, refFp32InBuf.data(), refFp32InBuf.size() * sizeof(float),
-                rShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &rIn);
-            if (st) refinerApi->ReleaseStatus(st);
+          UINT stepW = inW;
+          UINT stepH = inH;
+          const UINT overlap = useTiling ? 24u : 0u;
+          if (useTiling) {
+            const UINT tilesX = std::max<UINT>(1, (inW + tileMaxW - 1) / tileMaxW);
+            const UINT tilesY = std::max<UINT>(1, (inH + tileMaxH - 1) / tileMaxH);
+            stepW = std::min<UINT>(tileMaxW, ((inW + tilesX - 1) / tilesX + 3) & ~3u);
+            stepH = std::min<UINT>(tileMaxH, ((inH + tilesY - 1) / tilesY + 3) & ~3u);
           }
 
-          if (!rIn) continue;
-          OrtValue* rOut = nullptr;
-          OrtStatus* st = refinerApi->Run(refinerSession, nullptr, rInNames, &rIn, 1, rOutNames, 1, &rOut);
-          if (!st && rOut) {
-            OrtTensorTypeAndShapeInfo* info = nullptr;
-            if (!refinerApi->GetTensorTypeAndShape(rOut, &info) && info) {
-              ONNXTensorElementDataType oType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
-              refinerApi->GetTensorElementType(info, &oType);
-              void* oData = nullptr;
-              refinerApi->GetTensorMutableData(rOut, &oData);
-              if (oData && oType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
-                const uint16_t* r = static_cast<const uint16_t*>(oData);
-                const uint16_t* g = r + rPlane;
-                const uint16_t* b = g + rPlane;
-                for (UINT y = 0; y < rh; ++y) {
-                  uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
-                  size_t off = static_cast<size_t>(y) * rw;
-                  for (UINT x = 0; x < rw; ++x) {
-                    dstRow[x * 4 + 0] = static_cast<uint8_t>(dstRow[x * 4 + 0] * keepW + g_halfToByte[r[off + x]] * curCreat + 0.5f);
-                    dstRow[x * 4 + 1] = static_cast<uint8_t>(dstRow[x * 4 + 1] * keepW + g_halfToByte[g[off + x]] * curCreat + 0.5f);
-                    dstRow[x * 4 + 2] = static_cast<uint8_t>(dstRow[x * 4 + 2] * keepW + g_halfToByte[b[off + x]] * curCreat + 0.5f);
+          int detectedScale = expectedScale;
+          bool outAllocated = false;
+
+          for (UINT ty = 0; ty < inH; ty += stepH) {
+            const UINT coreH = std::min(stepH, inH - ty);
+            const UINT padTop = (ty > 0) ? std::min(overlap, ty) : 0u;
+            const UINT padBot = (ty + coreH < inH) ? std::min(overlap, inH - (ty + coreH)) : 0u;
+            const UINT inY0 = ty - padTop;
+            const UINT th = coreH + padTop + padBot;
+
+            for (UINT tx = 0; tx < inW; tx += stepW) {
+              const UINT coreW = std::min(stepW, inW - tx);
+              const UINT padLeft = (tx > 0) ? std::min(overlap, tx) : 0u;
+              const UINT padRight = (tx + coreW < inW) ? std::min(overlap, inW - (tx + coreW)) : 0u;
+              const UINT inX0 = tx - padLeft;
+              const UINT tw = coreW + padLeft + padRight;
+
+              const size_t plane = static_cast<size_t>(tw) * th;
+              const int64_t inShape[4] = {1, 3, static_cast<int64_t>(th), static_cast<int64_t>(tw)};
+              OrtValue* inputTensor = nullptr;
+
+              if (ortInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                ensureHalfLuts();
+                fp16InBuf.resize(plane * 3);
+                uint16_t* dstR = fp16InBuf.data();
+                uint16_t* dstG = dstR + plane;
+                uint16_t* dstB = dstG + plane;
+                parallelForRows(th, [&](UINT y0, UINT y1) {
+                  for (UINT y = y0; y < y1; ++y) {
+                    const uint8_t* row = srcBase + (inY0 + y) * mapped.RowPitch + inX0 * 4;
+                    size_t rowOff = static_cast<size_t>(y) * tw;
+                    for (UINT x = 0; x < tw; ++x) {
+                      dstR[rowOff + x] = g_byteToHalf[row[x * 4 + 0]];
+                      dstG[rowOff + x] = g_byteToHalf[row[x * 4 + 1]];
+                      dstB[rowOff + x] = g_byteToHalf[row[x * 4 + 2]];
+                    }
                   }
-                }
-              } else if (oData && oType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                const float* r = static_cast<const float*>(oData);
-                const float* g = r + rPlane;
-                const float* b = g + rPlane;
-                for (UINT y = 0; y < rh; ++y) {
-                  uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
-                  size_t off = static_cast<size_t>(y) * rw;
-                  for (UINT x = 0; x < rw; ++x) {
-                    uint8_t rr = static_cast<uint8_t>(std::clamp(r[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                    uint8_t gg = static_cast<uint8_t>(std::clamp(g[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                    uint8_t bb = static_cast<uint8_t>(std::clamp(b[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
-                    dstRow[x * 4 + 0] = static_cast<uint8_t>(dstRow[x * 4 + 0] * keepW + rr * curCreat + 0.5f);
-                    dstRow[x * 4 + 1] = static_cast<uint8_t>(dstRow[x * 4 + 1] * keepW + gg * curCreat + 0.5f);
-                    dstRow[x * 4 + 2] = static_cast<uint8_t>(dstRow[x * 4 + 2] * keepW + bb * curCreat + 0.5f);
+                });
+                OrtStatus* st = runApi->CreateTensorWithDataAsOrtValue(
+                    runMem, fp16InBuf.data(), fp16InBuf.size() * sizeof(uint16_t),
+                    inShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &inputTensor);
+                if (st) runApi->ReleaseStatus(st);
+              } else {
+                fp32InBuf.resize(plane * 3);
+                float* dstR = fp32InBuf.data();
+                float* dstG = dstR + plane;
+                float* dstB = dstG + plane;
+                parallelForRows(th, [&](UINT y0, UINT y1) {
+                  for (UINT y = y0; y < y1; ++y) {
+                    const uint8_t* row = srcBase + (inY0 + y) * mapped.RowPitch + inX0 * 4;
+                    size_t rowOff = static_cast<size_t>(y) * tw;
+                    for (UINT x = 0; x < tw; ++x) {
+                      dstR[rowOff + x] = row[x * 4 + 0] * inv255;
+                      dstG[rowOff + x] = row[x * 4 + 1] * inv255;
+                      dstB[rowOff + x] = row[x * 4 + 2] * inv255;
+                    }
                   }
-                }
+                });
+                OrtStatus* st = runApi->CreateTensorWithDataAsOrtValue(
+                    runMem, fp32InBuf.data(), fp32InBuf.size() * sizeof(float),
+                    inShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inputTensor);
+                if (st) runApi->ReleaseStatus(st);
               }
-              refinerApi->ReleaseTensorTypeAndShapeInfo(info);
+
+              if (!inputTensor) continue;
+              OrtValue* outTensor = nullptr;
+              OrtStatus* st = runApi->Run(ortSession, nullptr, inNames, &inputTensor, 1, outNames, 1, &outTensor);
+              if (!st && outTensor) {
+                OrtTensorTypeAndShapeInfo* outInfo = nullptr;
+                if (!runApi->GetTensorTypeAndShape(outTensor, &outInfo) && outInfo) {
+                  ONNXTensorElementDataType outType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+                  runApi->GetTensorElementType(outInfo, &outType);
+                  int64_t dims[4] = {};
+                  size_t dimCnt = 0;
+                  runApi->GetDimensionsCount(outInfo, &dimCnt);
+                  if (dimCnt == 4) {
+                    runApi->GetDimensions(outInfo, dims, 4);
+                    if (dims[1] == 3 && dims[2] > 0 && dims[3] > 0) {
+                      const UINT oTh = static_cast<UINT>(dims[2]);
+                      const UINT oTw = static_cast<UINT>(dims[3]);
+                      if (!outAllocated) {
+                        detectedScale = std::max(1, static_cast<int>(oTw / tw));
+                        outW = inW * static_cast<UINT>(detectedScale);
+                        outH = inH * static_cast<UINT>(detectedScale);
+                        outRgbaBuf.assign(static_cast<size_t>(outW) * outH * 4, 255);
+                        outAllocated = true;
+                      }
+                      const size_t tilePlane = static_cast<size_t>(oTw) * oTh;
+                      void* outData = nullptr;
+                      runApi->GetTensorMutableData(outTensor, &outData);
+
+                      const UINT sc = static_cast<UINT>(detectedScale);
+                      const UINT cropLeft = padLeft * sc;
+                      const UINT cropTop = padTop * sc;
+                      const UINT copyW = std::min(coreW * sc, oTw - cropLeft);
+                      const UINT copyH = std::min(coreH * sc, oTh - cropTop);
+                      const UINT dstX0 = tx * sc;
+                      const UINT dstY0 = ty * sc;
+
+                      if (outData && outType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                        const uint16_t* r = static_cast<const uint16_t*>(outData);
+                        const uint16_t* g = r + tilePlane;
+                        const uint16_t* b = g + tilePlane;
+                        parallelForRows(copyH, [&](UINT y0, UINT y1) {
+                          for (UINT y = y0; y < y1 && (dstY0 + y) < outH; ++y) {
+                            uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(dstY0 + y) * outW + dstX0) * 4;
+                            size_t srcRow = static_cast<size_t>(cropTop + y) * oTw + cropLeft;
+                            for (UINT x = 0; x < copyW && (dstX0 + x) < outW; ++x) {
+                              dstRow[x * 4 + 0] = g_halfToByte[r[srcRow + x]];
+                              dstRow[x * 4 + 1] = g_halfToByte[g[srcRow + x]];
+                              dstRow[x * 4 + 2] = g_halfToByte[b[srcRow + x]];
+                              dstRow[x * 4 + 3] = 255;
+                            }
+                          }
+                        });
+                        ranAi = true;
+                      } else if (outData && outType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                        const float* r = static_cast<const float*>(outData);
+                        const float* g = r + tilePlane;
+                        const float* b = g + tilePlane;
+                        parallelForRows(copyH, [&](UINT y0, UINT y1) {
+                          for (UINT y = y0; y < y1 && (dstY0 + y) < outH; ++y) {
+                            uint8_t* dstRow = outRgbaBuf.data() + (static_cast<size_t>(dstY0 + y) * outW + dstX0) * 4;
+                            size_t srcRow = static_cast<size_t>(cropTop + y) * oTw + cropLeft;
+                            for (UINT x = 0; x < copyW && (dstX0 + x) < outW; ++x) {
+                              dstRow[x * 4 + 0] = static_cast<uint8_t>(std::clamp(r[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                              dstRow[x * 4 + 1] = static_cast<uint8_t>(std::clamp(g[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                              dstRow[x * 4 + 2] = static_cast<uint8_t>(std::clamp(b[srcRow + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                              dstRow[x * 4 + 3] = 255;
+                            }
+                          }
+                        });
+                        ranAi = true;
+                      }
+                    }
+                  }
+                  runApi->ReleaseTensorTypeAndShapeInfo(outInfo);
+                }
+                runApi->ReleaseValue(outTensor);
+              } else if (st) {
+                runApi->ReleaseStatus(st);
+              }
+              runApi->ReleaseValue(inputTensor);
             }
-            refinerApi->ReleaseValue(rOut);
-          } else if (st) {
-            refinerApi->ReleaseStatus(st);
           }
-          refinerApi->ReleaseValue(rIn);
+          ctx->Unmap(liveRes.stagingReadTex.Get(), 0);
+        }
+
+        // 3b. Stage 2 Modular 1x Creative Refiner sidecar (24-px overlap halo crop -> zero tile seams!)
+        if (ranAi && outW > 0 && outH > 0 && refinerActive) {
+          ensureHalfLuts();
+          const char* rInNames[] = {refinerInputName.c_str()};
+          const char* rOutNames[] = {refinerOutputName.c_str()};
+          const bool refTile = (outW > 1920 || outH > 1080);
+          UINT rStepW = outW;
+          UINT rStepH = outH;
+          const UINT rOverlap = refTile ? 24u : 0u; // Even multiple of 2 for PixelUnshuffle(2) & >16px receptive field!
+          if (refTile) {
+            const UINT rTilesX = std::max<UINT>(1, (outW + 960 - 1) / 960);
+            const UINT rTilesY = std::max<UINT>(1, (outH + 540 - 1) / 540);
+            rStepW = std::min<UINT>(960, ((outW + rTilesX - 1) / rTilesX + 3) & ~3u);
+            rStepH = std::min<UINT>(540, ((outH + rTilesY - 1) / rTilesY + 3) & ~3u);
+          }
+          const float inv255 = 1.0f / 255.0f;
+          const float keepW = 1.0f - curCreat;
+          // Write refined tiles into a separate buffer so neighboring overlap halos always read clean Stage-1 pixels
+          std::vector<uint8_t> refOutBuf = outRgbaBuf;
+
+          for (UINT ry = 0; ry < outH; ry += rStepH) {
+            const UINT rCoreH = std::min(rStepH, outH - ry);
+            const UINT rPadTop = (ry > 0) ? std::min(rOverlap, ry) : 0u;
+            const UINT rPadBot = (ry + rCoreH < outH) ? std::min(rOverlap, outH - (ry + rCoreH)) : 0u;
+            const UINT rInY0 = ry - rPadTop;
+            const UINT rh = rCoreH + rPadTop + rPadBot;
+
+            for (UINT rx = 0; rx < outW; rx += rStepW) {
+              const UINT rCoreW = std::min(rStepW, outW - rx);
+              const UINT rPadLeft = (rx > 0) ? std::min(rOverlap, rx) : 0u;
+              const UINT rPadRight = (rx + rCoreW < outW) ? std::min(rOverlap, outW - (rx + rCoreW)) : 0u;
+              const UINT rInX0 = rx - rPadLeft;
+              const UINT rw = rCoreW + rPadLeft + rPadRight;
+
+              if (rw < 64 || rh < 64) continue;
+              const size_t rPlane = static_cast<size_t>(rw) * rh;
+              const int64_t rShape[4] = {1, 3, static_cast<int64_t>(rh), static_cast<int64_t>(rw)};
+              OrtValue* rIn = nullptr;
+
+              if (refinerInputType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                refFp16InBuf.resize(rPlane * 3);
+                uint16_t* dR = refFp16InBuf.data();
+                uint16_t* dG = dR + rPlane;
+                uint16_t* dB = dG + rPlane;
+                parallelForRows(rh, [&](UINT y0, UINT y1) {
+                  for (UINT y = y0; y < y1; ++y) {
+                    const uint8_t* srcRow = outRgbaBuf.data() + (static_cast<size_t>(rInY0 + y) * outW + rInX0) * 4;
+                    size_t off = static_cast<size_t>(y) * rw;
+                    for (UINT x = 0; x < rw; ++x) {
+                      dR[off + x] = g_byteToHalf[srcRow[x * 4 + 0]];
+                      dG[off + x] = g_byteToHalf[srcRow[x * 4 + 1]];
+                      dB[off + x] = g_byteToHalf[srcRow[x * 4 + 2]];
+                    }
+                  }
+                });
+                OrtStatus* st = refinerApi->CreateTensorWithDataAsOrtValue(
+                    refinerMemInfo, refFp16InBuf.data(), refFp16InBuf.size() * sizeof(uint16_t),
+                    rShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, &rIn);
+                if (st) refinerApi->ReleaseStatus(st);
+              } else {
+                refFp32InBuf.resize(rPlane * 3);
+                float* dR = refFp32InBuf.data();
+                float* dG = dR + rPlane;
+                float* dB = dG + rPlane;
+                parallelForRows(rh, [&](UINT y0, UINT y1) {
+                  for (UINT y = y0; y < y1; ++y) {
+                    const uint8_t* srcRow = outRgbaBuf.data() + (static_cast<size_t>(rInY0 + y) * outW + rInX0) * 4;
+                    size_t off = static_cast<size_t>(y) * rw;
+                    for (UINT x = 0; x < rw; ++x) {
+                      dR[off + x] = srcRow[x * 4 + 0] * inv255;
+                      dG[off + x] = srcRow[x * 4 + 1] * inv255;
+                      dB[off + x] = srcRow[x * 4 + 2] * inv255;
+                    }
+                  }
+                });
+                OrtStatus* st = refinerApi->CreateTensorWithDataAsOrtValue(
+                    refinerMemInfo, refFp32InBuf.data(), refFp32InBuf.size() * sizeof(float),
+                    rShape, 4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &rIn);
+                if (st) refinerApi->ReleaseStatus(st);
+              }
+
+              if (!rIn) continue;
+              OrtValue* rOut = nullptr;
+              OrtStatus* st = refinerApi->Run(refinerSession, nullptr, rInNames, &rIn, 1, rOutNames, 1, &rOut);
+              if (!st && rOut) {
+                OrtTensorTypeAndShapeInfo* info = nullptr;
+                if (!refinerApi->GetTensorTypeAndShape(rOut, &info) && info) {
+                  ONNXTensorElementDataType oType = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+                  refinerApi->GetTensorElementType(info, &oType);
+                  void* oData = nullptr;
+                  refinerApi->GetTensorMutableData(rOut, &oData);
+                  if (oData && oType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+                    const uint16_t* r = static_cast<const uint16_t*>(oData);
+                    const uint16_t* g = r + rPlane;
+                    const uint16_t* b = g + rPlane;
+                    parallelForRows(rCoreH, [&](UINT y0, UINT y1) {
+                      for (UINT y = y0; y < y1; ++y) {
+                        const uint8_t* origRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
+                        uint8_t* dstRow = refOutBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
+                        size_t off = static_cast<size_t>(rPadTop + y) * rw + rPadLeft;
+                        for (UINT x = 0; x < rCoreW; ++x) {
+                          dstRow[x * 4 + 0] = static_cast<uint8_t>(origRow[x * 4 + 0] * keepW + g_halfToByte[r[off + x]] * curCreat + 0.5f);
+                          dstRow[x * 4 + 1] = static_cast<uint8_t>(origRow[x * 4 + 1] * keepW + g_halfToByte[g[off + x]] * curCreat + 0.5f);
+                          dstRow[x * 4 + 2] = static_cast<uint8_t>(origRow[x * 4 + 2] * keepW + g_halfToByte[b[off + x]] * curCreat + 0.5f);
+                        }
+                      }
+                    });
+                  } else if (oData && oType == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+                    const float* r = static_cast<const float*>(oData);
+                    const float* g = r + rPlane;
+                    const float* b = g + rPlane;
+                    parallelForRows(rCoreH, [&](UINT y0, UINT y1) {
+                      for (UINT y = y0; y < y1; ++y) {
+                        const uint8_t* origRow = outRgbaBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
+                        uint8_t* dstRow = refOutBuf.data() + (static_cast<size_t>(ry + y) * outW + rx) * 4;
+                        size_t off = static_cast<size_t>(rPadTop + y) * rw + rPadLeft;
+                        for (UINT x = 0; x < rCoreW; ++x) {
+                          uint8_t rr = static_cast<uint8_t>(std::clamp(r[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                          uint8_t gg = static_cast<uint8_t>(std::clamp(g[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                          uint8_t bb = static_cast<uint8_t>(std::clamp(b[off + x], 0.0f, 1.0f) * 255.0f + 0.5f);
+                          dstRow[x * 4 + 0] = static_cast<uint8_t>(origRow[x * 4 + 0] * keepW + rr * curCreat + 0.5f);
+                          dstRow[x * 4 + 1] = static_cast<uint8_t>(origRow[x * 4 + 1] * keepW + gg * curCreat + 0.5f);
+                          dstRow[x * 4 + 2] = static_cast<uint8_t>(origRow[x * 4 + 2] * keepW + bb * curCreat + 0.5f);
+                        }
+                      }
+                    });
+                  }
+                  refinerApi->ReleaseTensorTypeAndShapeInfo(info);
+                }
+                refinerApi->ReleaseValue(rOut);
+              } else if (st) {
+                refinerApi->ReleaseStatus(st);
+              }
+              refinerApi->ReleaseValue(rIn);
+            }
+          }
+          outRgbaBuf.swap(refOutBuf);
         }
       }
+
+      if (ranAi && outW > 0 && outH > 0) {
+        lastProcessedFrameSeq = curFrameSeq;
+        lastProcessedModelGen = curModelGen;
+        lastProcessedInW = inW;
+        lastProcessedInH = inH;
+        lastProcessedCreat = refinerActive ? curCreat : 0.0f;
+        lastOutW = outW;
+        lastOutH = outH;
+      }
     }
 
-    // 4. Upload AI output texture & blend strictly inside the active video rect viewport
+    // 4. Upload AI output texture (if not already on GPU) & blend strictly inside the active video rect viewport
     if (ranAi && outW > 0 && outH > 0 && liveRes.ensureOutputTex(dev.Get(), outW, outH)) {
-      ctx->UpdateSubresource(liveRes.aiOutTex.Get(), 0, nullptr, outRgbaBuf.data(), outW * 4, 0);
+      if (!aiOutAlreadyOnGpu) {
+        ctx->UpdateSubresource(liveRes.aiOutTex.Get(), 0, nullptr, outRgbaBuf.data(), outW * 4, 0);
+      }
+      ctx->OMSetBlendState(liveRes.blendState.Get(), nullptr, 0xFFFFFFFFu);
+      ctx->RSSetState(liveRes.rsState.Get());
+      ctx->IASetInputLayout(nullptr);
+      ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      ctx->VSSetShader(liveRes.vs.Get(), nullptr, 0);
+      ID3D11SamplerState* blendSamp = liveRes.sampler.Get();
+      ctx->PSSetSamplers(0, 1, &blendSamp);
 
       BlendCB cbData = {
           blend,
@@ -1389,7 +1977,7 @@ struct UpscalerStage::Impl {
     if (W == 0 || H == 0) return;
 
     // Normalize any swapchain format (BGRA8, RGBA8, R10G10B10A2, FP16) -> RGBA8 via our GPU shader
-    if (!liveRes.ensureBase(dev.Get())) return;
+    if (!liveRes.ensureBase(dev.Get(), pCudaGraphicsUnregisterResource)) return;
     if (!liveRes.ensureBackBufCopy(dev.Get(), bbDesc)) return;
 
     D3D11_TEXTURE2D_DESC rtDesc = {};
@@ -1738,6 +2326,7 @@ UpscalerRuntimeInfo UpscalerStage::probeRuntime(const std::wstring& ortDir, cons
       impl_->pCudaGraphicsUnregisterResource = reinterpret_cast<fn_cudaGraphicsUnregisterResource>(GetProcAddress(impl_->cudartDll, "cudaGraphicsUnregisterResource"));
       impl_->pCudaGraphicsMapResources = reinterpret_cast<fn_cudaGraphicsMapResources>(GetProcAddress(impl_->cudartDll, "cudaGraphicsMapResources"));
       impl_->pCudaGraphicsUnmapResources = reinterpret_cast<fn_cudaGraphicsUnmapResources>(GetProcAddress(impl_->cudartDll, "cudaGraphicsUnmapResources"));
+      impl_->pCudaGraphicsResourceGetMappedPointer = reinterpret_cast<fn_cudaGraphicsResourceGetMappedPointer>(GetProcAddress(impl_->cudartDll, "cudaGraphicsResourceGetMappedPointer"));
     }
   }
   // Load ONNX Runtime GPU (TensorrtExecutionProvider) from ~/.luma-player/tensorrt/ if installed.
@@ -1839,6 +2428,10 @@ UpscalerTelemetry UpscalerStage::loadModel(
     // so Electron's UI thread and libmpv's render thread NEVER freeze!
     impl_->isLoadingModel.store(true);
     impl_->telemetry.status = "compiling";
+    if (impl_->trtOrtApi && !impl_->cudaMemInfo) {
+      OrtStatus* cst = impl_->trtOrtApi->CreateMemoryInfo("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault, &impl_->cudaMemInfo);
+      if (cst) impl_->trtOrtApi->ReleaseStatus(cst);
+    }
     impl_->telemetry.backend = (impl_->runtime.tensorRtAvailable && impl_->trtOrtApi)
                                    ? "TensorRT FP16 (Building...)"
                                    : "ONNX DirectML (Loading...)";
@@ -2364,6 +2957,12 @@ bool UpscalerStage::pollScreenshot(std::vector<uint8_t>& outBgra, int& outW, int
   return true;
 }
 
+void UpscalerStage::notifyVideoFrame() {
+  if (impl_) {
+    impl_->videoFrameSeq.fetch_add(1, std::memory_order_release);
+  }
+}
+
 void UpscalerStage::shutdown() {
   std::lock_guard<std::mutex> lock(mutex_);
   impl_->loadGen.fetch_add(1);
@@ -2399,7 +2998,11 @@ void UpscalerStage::shutdown() {
   impl_->unloadSession();
   {
     std::lock_guard<std::mutex> ilock(impl_->inferMutex);
-    impl_->liveRes.reset();
+    impl_->liveRes.reset(impl_->pCudaGraphicsUnregisterResource);
+  }
+  if (impl_->cudaMemInfo && impl_->trtOrtApi) {
+    impl_->trtOrtApi->ReleaseMemoryInfo(impl_->cudaMemInfo);
+    impl_->cudaMemInfo = nullptr;
   }
   if (impl_->cpuMemInfo && impl_->ortApi) {
     impl_->ortApi->ReleaseMemoryInfo(impl_->cpuMemInfo);

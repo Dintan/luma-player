@@ -86,6 +86,10 @@ class UpscalerStage {
   // Updates exact SwapChain black-bar margins reported by libmpv (osd-dimensions/ml, mr, mt, mb, w, h).
   void setVideoMargins(int osdW, int osdH, int ml, int mr, int mt, int mb);
 
+  // Notifies the upscaler that a new video frame was decoded / sought / tone-mapped
+  // so duplicate Present() calls on high-refresh monitors reuse the cached GPU upscaled texture.
+  void notifyVideoFrame();
+
   // Non-blocking screenshot capture of the exact final post-upscaler / post-Clarity video frame.
   // When forceFresh is true, skips any cached frame and waits for the next freshly rendered frame.
   void armScreenshot(bool forceFresh = false);
